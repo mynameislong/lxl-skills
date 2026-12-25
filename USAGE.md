@@ -1,0 +1,127 @@
+# lxl-skills 使用说明
+
+在项目目录打开新会话，Codex 用 `$lxl-skills`，Claude Code 用 `/lxl-skills`。显式调用后直接说需求，或使用下列命令。
+
+- `$lxl-skills 只分析分页数量异常的原因`
+- `/lxl-skills 给模具列表增加物料名称查询`
+- `/lxl-skills 继续上次未完成的任务`
+
+```text
+$lxl-skills analyze 比对当前目录全部 Markdown 和附件图片，列出冲突与建议
+/lxl-skills dev 给物料列表增加订单号筛选
+```
+
+## 一页式速查（最常用的 5 句话）
+
+- `/lxl-skills analyze 梳理当前目录需求和代码差异，列出冲突与建议`（只读）
+- `/lxl-skills fix 修复列表分页总数不准的问题`（L1 通常仅确认 1~2 次）
+- `/lxl-skills dev 给列表接口增加按状态筛选`（L2 通常确认 2~3 次）
+- `/lxl-skills review 检查当前未提交改动的风险与边界`（只读审查）
+- `/lxl-skills resume`（续办上次未完成的 L2 任务）
+
+> **前置环境**：脚本工具需要 **Python 3.11+**（Windows 若 `python` 指向微软商店占位符或旧版本，可改用 `py -3.11`）。从目标业务项目调用脚本时请使用技能安装目录绝对路径 `<skill>/scripts/...`。
+
+| 入口后的参数 | 用途 |
+| --- | --- |
+| `analyze [需求]` | 只读调查。默认当前目录，可指定 `scope=git-root` 或 `scope="docs"`。详见[材料与图片](references/intake.md) |
+| `fix <需求>` | 定位并修复问题 |
+| `dev <需求>` | 开发新功能 |
+| `refactor <需求>` | 按风险选择工作流 |
+| `review <范围>` | 只读审查已有代码及关联业务 |
+| `test <范围>` | 独立验收，先确认目标和副作用 |
+| `status [taskId]` | 只读查询 |
+| `resume [taskId]`、`cancel [taskId]` | 按[任务控制](references/task-control.md)续办或取消。多个任务先选 ID，取消保留代码和记录，清理本任务资源 |
+| `evolve` | 审阅、合并或归档待审经验与回归用例草案（详见[经验与画像](references/learning.md)） |
+
+指定模式优先，省略时先只读调查。提问、确认和分流按唯一规则[提问卡](references/questions.md)执行；L1/L2 的流程细节见 [L1](workflows/l1-lite.md) 与 [L2](workflows/l2-full.md)。完整方案确认后再实施。L1 默认免检查点，会话记录基线、验收与交付证据。L2-normal 与 L2-high 在 `.lxl-skills/state/<taskId>.md` 保存检查点并维护清单（Python 3.11+ 可读旧 v3 外置清单），综合交付报告写入 `.lxl-skills/deliveries/<taskId>.md`；L2-high 另需独立审查和独立验收。实质变化按[中途重新授权](references/edge-cases.md#中途重新授权)处理。详见[检查点](references/templates.md)及[验收输入](references/test-report.md)。
+
+## 建表与加字段
+
+显式调用技能后，涉及表结构的任务会按需读取[建表与改表规则](references/database-schema.md)。只看方案可用 `$lxl-skills analyze 参考同模块现有明细表，给出退货明细表的建表 SQL 草案`。
+
+日常加字段可以在普通对话里直接指定规则文件。希望项目内持续复用时，可将下面一行写入业务项目的 `AGENTS.md`，把 `<skill>` 换成当前环境可读的技能目录绝对路径。
+
+> 建表、改表、调整索引或约束、变更持久化映射及生成或审查相关 SQL 时，读取 `<skill>/references/database-schema.md` 并按指引加载专项规范。
+
+单独引用时按任务范围处理，执行 DDL 仍需单独明确授权。
+
+### 数据库规则回归场景
+
+在新会话中逐项模拟左列请求，按右列核对结果。模拟仅输出草案和下一步，跳过实际启服和写库。
+
+| 假设场景 | 预期行为 |
+| --- | --- |
+| PostgreSQL 新建物料表，含附件、表内有效编码唯一 | 10 个公共列含 UUID 主键、中文注释、附件元数据 jsonb、部分唯一索引 |
+| 旧表缺创建人名称，只加可空备注 | 只加备注及注释。列或迁移已有相同定义时复用 |
+| 租户内物料编码分版本，逻辑删除后可复用 | 按租户、编码、版本联合约束有效记录，恢复时检查冲突 |
+| 历史快照允许重复编码 | 保留重复记录的写入能力 |
+| 存量表新增必填列，历史值来源未知 | 确认回填依据及旧版写入兼容性 |
+| 批量更新漏填修改人，逻辑删除记录仍可查 | 按实测写入和查询结果报告验收失败 |
+| 生成加列 SQL 供用户手动执行 | 交付脚本和待验证项，执行状态标为待用户执行 |
+
+## 一键启服验收与环境探测（`service_verify.py`）
+
+```text
+python <skill>/scripts/service_verify.py parse-config --file <配置文件路径>
+python <skill>/scripts/service_verify.py init-profile --root <项目绝对路径>
+python <skill>/scripts/service_verify.py template --mode l1|l2
+python <skill>/scripts/service_verify.py run --input - [--strict-exit] [--diagnostics]
+python <skill>/scripts/service_verify.py check-ports --ports 8080,8081
+```
+
+`run` 内置端口预检、启服、TCP 优先 + 15s HTTP 探活、统一脱敏（命令输出、日志尾部与响应预览）、`finally` 清理/强杀进程树与端口释放核验。`--strict-exit` 可在 `result.passed=false` 时返回退出码 `1`（仍输出完整 JSON）；`--diagnostics` 只读返回预检、启服、探活、验收、清理、停服和端口释放耗时，不改变验收判定。默认保持退出码 `0` 以兼容旧脚本。
+
+## 批量接口验收
+
+多个 API 用例已获授权、目标已核实且配置文件可用时，从标准输入传入 UTF-8 JSON 批跑：
+
+```text
+python <skill>/scripts/http_suite.py --root <项目绝对路径> --input - [--diagnostics]
+```
+
+默认使用 curl。明确允许使用内置传输时，设置 `suite.transport="auto"`，仅简单、独立、无自定义请求头和请求体的 `http://127.0.0.1` 或 `http://[::1]` 只读 GET 可走快速路径。提取、清理、依赖、写入和指定 curl 退出码等场景仍使用 curl。报告标明实际传输，示例命令供复现。要求全部使用 curl 时保持默认。服务验收拒绝未知 `assert_*` 及新旧断言冲突；历史清理核销和中断恢复见[清理记录](references/test-report.md#清理记录)。
+
+每个用例显式填写 `mode`、`expected.status` 和业务断言；`config_source` 支持常见配置文件（如 `appsettings*.json`、`application*.yml/yaml/properties`、`config*.json/yaml/toml`、`.env*`、`settings.py`、`pyproject.toml`、`package.json`）。对 `127.0.0.1` / `localhost` / `::1` 默认启用 `--noproxy *`（显式传 `noproxy: false` 可关闭）。支持 `extract` 提取响应变量并在后续用例用 `{{caseId.varName}}` 引用（敏感变量自动脱敏），支持顶层 `cleanup` 阶段按 `run_if_passed` 或 `run_if_extracted` 独立收尾。可用 `--base-suite .lxl-skills/suites/<模块>.json` 合并历史回归套件，全部通过时可用 `--export-suite` 导出脱敏套件。`--diagnostics` 只读返回准备、校验、用例执行、报告生成、报告写入、响应组装与套件导出的耗时，不改变断言或清理判定；`service_verify.py run --diagnostics` 会同时透传到嵌入的 `http_suite`。完整字段、依赖调度与增量重验（合并保留历次清理记录）见[接口验收](references/test-report.md#http-验收)。
+
+## 安装和查版本
+
+只读诊断检查点：`python scripts/checkpoint.py check --root <项目绝对路径> --task-id <任务> --diagnostics`。额外展示未覆盖文件、清理能力边界和分阶段耗时，不写状态、不改变通过条件。计时字段有包含关系：`read_and_scan` 包含 `input/state_read/manifest_refresh`，`verification` 包含 `setup/cases/http_suite/verify_command`；这些汇总项和子项不能重复相加。其他检查点命令可追加 `--diagnostics` 查看总耗时。文件没有基线时只表示覆盖缺口，不能当作已确认的新增、修改或删除。`service_verify.py run --diagnostics` 与 `http_suite.py --diagnostics` 同样只增加耗时字段，不改变普通输出、业务断言或清理结果。
+
+多任务总览、项目画像与经验沉淀：`python scripts/checkpoint.py status --root <项目绝对路径>`（省略 `--task-id`）列出全部活动任务、残留锁、画像状态与待审草案提醒；`python scripts/checkpoint.py profile --root <项目绝对路径>` 只读核对 `.lxl-skills/profile.json`（加 `--write` 且 `user_confirmed=true` 可授权更新）；`python scripts/checkpoint.py evolve --root <项目绝对路径>` 查看待审草案（支持 stdin JSON `action`: `status` / `record` / `auto-merge-low` / `apply`，默认满 3 条或超 7 天在交付末尾顺带提醒）。
+
+安装 `Doctor` 展示全部安装锁和 `new` 暂存路径，历史 `previous` 备份默认只展示最近 3 条（加 `-VerboseBackups` / `--verbose-backups` 展开全部）。备份存在本身不代表故障；先核实安装进程、目标归属和现场，再按原备份恢复规则处理。诊断不删除锁、不自动恢复目录；需清理旧备份时显式执行 `-PruneBackups -Keep 5 -DryRun`（Bash 用 `--prune-backups --keep 5 --dry-run`）先预览，仅清理合规纯 `previous` 批次。
+
+在技能源码目录运行相应命令，追加下表参数选择操作。首次安装省略参数。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
+```
+
+```bash
+bash ./scripts/install.sh
+```
+
+| 操作 | PowerShell | Bash |
+| --- | --- | --- |
+| 校验源码 | `-Validate` | `--validate` |
+| 查实际路径及副本一致性 | `-Doctor` | `--doctor` |
+| 预览同步 | `-Sync -DryRun` | `--sync --dry-run` |
+| 同步 | `-Sync` | `--sync` |
+| 预览/清理历史备份 | `-PruneBackups -Keep 5 -DryRun` | `--prune-backups --keep 5 --dry-run` |
+| 卸载并备份 | `-Uninstall` | `--uninstall` |
+
+在诊断列出的各安装目录查看 `SKILL.md` 的 `metadata.version`，对照[更新记录](CHANGELOG.md)。Codex 默认 `~/.agents/skills`，设有 `CODEX_HOME` 时用其 `skills`，优先链接。Claude 默认 `~/.claude/skills`，设有 `CLAUDE_CONFIG_DIR` 时用其 `skills`，安装显式触发副本。PowerShell 支持 `-Source`、`-ClaudeDir`、`-CodexDir`，Bash 按 Claude、Codex 顺序传目录。Git Bash 转用 PowerShell。
+
+`.lxl-skills-install` 核对副本归属和指纹，遇未知目录先核实。更新或卸载的旧版位于同级 `skills.lxl-skills-backups/<批次>/previous`。恢复前核对路径、类型和入口空闲情况，链接只移动链接本身。其他入口单独诊断。安装后新开会话验证。
+
+诊断显示源码版本。若 Claude 旧链接指向当前源码，先预览同步，再同步备份链接并安装含专属调用设置的副本。指向其他源码的链接及来源不明的目录保持原样。
+
+各版本变化见[更新记录](CHANGELOG.md)。独立 HTTP 验收通过并完成清理后执行 `finish-test`，详见[验收收尾](references/test-report.md#独立-http-验收)。
+
+## 2.7.0 升级与基准
+
+L1 按影响选择验收项，中途升级时交接已改文件及前后摘要。新 L2 任务按方案指定验收目标，业务验收提供实测证据。取消后用 `status` 核对清理状态，完成后用 `settle-cancel` 登记。详见[检查点协议](references/templates.md)及[任务控制](references/task-control.md)。
+
+服务业务用例必填状态码及断言；旧画像首次复用前核对配置，确认后重存摘要。正式验收范围、历史核销、异常恢复见[验收规则](references/test-report.md#2616-验收规则)。诊断字段 transport 和 curl_reasons 可统计实际执行器及回退原因。业务写入、带认证请求和 POST 保留 curl；不根据方法名猜测读写安全性。
+
+`python -B scripts/benchmark.py --gate` 在临时项目和回环服务执行 20 次采样，返回中位数、P95、完整正文末项断言的 Python 内存峰值。4 个空闲端口 P95 应低于 20ms，2,000 条直接变量依赖校验 P95 应低于 100ms；门槛用于同机回归，不代表模型、构建或业务服务端到端提速。

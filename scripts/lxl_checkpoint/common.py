@@ -1,0 +1,195 @@
+"""检查点共用的输入、路径与锁校验。"""
+import json
+import os
+import re
+import stat
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+TASK = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+SHA = re.compile(r"^[0-9a-f]{64}$")
+REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+class StateError(Exception):
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
+def bad(code, message):
+    raise StateError(code, message)
+
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def pairs(items):
+    out = {}
+    for key, value in items:
+        if key in out:
+            bad("DUPLICATE_KEY", f"Duplicate JSON key: {key}")
+        out[key] = value
+    return out
+
+
+def loads(text):
+    try:
+        return json.loads(text, object_pairs_hook=pairs,
+                          parse_constant=lambda x: bad("INVALID_NUMBER", f"Non-finite number: {x}"))
+    except StateError:
+        raise
+    except (json.JSONDecodeError, UnicodeError) as exc:
+        bad("INVALID_JSON", str(exc))
+
+
+def is_link(info):
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & REPARSE)
+
+
+def link(path: Path) -> bool:
+    try:
+        return is_link(path.lstat())
+    except FileNotFoundError:
+        return False
+
+
+def root(value):
+    try:
+        result = Path(value).resolve(strict=True)
+    except (TypeError, OSError) as exc:
+        bad("INVALID_ROOT", str(exc))
+    if not result.is_dir():
+        bad("INVALID_ROOT", "Project root is not a directory")
+    return result
+
+
+def directory(project: Path, create=False):
+    current = project
+    for part in (".lxl-skills", "state"):
+        current /= part
+        if current.exists() or current.is_symlink():
+            if link(current) or not current.is_dir():
+                bad("UNSAFE_STATE_PATH", str(current))
+        elif create:
+            try:
+                current.mkdir()
+            except FileExistsError:
+                if link(current) or not current.is_dir():
+                    bad("UNSAFE_STATE_PATH", str(current))
+            except OSError as exc:
+                bad("STATE_DIR_WRITE_FAILED", str(exc))
+        else:
+            continue
+        if current.exists():
+            try:
+                if not current.resolve(strict=True).is_relative_to(project):
+                    bad("UNSAFE_STATE_PATH", "State directory escapes project root")
+            except OSError as exc:
+                bad("UNSAFE_STATE_PATH", str(exc))
+    return project / ".lxl-skills" / "state"
+
+
+def relative(value):
+    if (not isinstance(value, str) or not value or value.startswith("/") or "\\" in value
+            or ":" in value or "\x00" in value
+            or any(x in ("", ".", "..") for x in value.split("/"))):
+        bad("INVALID_PATH", f"Unsafe relative path: {value!r}")
+    return value
+
+
+def state_path(folder: Path, task):
+    if not isinstance(task, str) or not TASK.fullmatch(task):
+        bad("INVALID_TASK_ID", "Task ID contains an invalid character")
+    return folder / f"{task}.md"
+
+
+def time_ok(value, field):
+    if not isinstance(value, str):
+        bad("INVALID_STATE", f"{field} must be a timezone timestamp")
+    try:
+        if datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is None:
+            raise ValueError
+    except ValueError:
+        bad("INVALID_STATE", f"{field} must include a timezone")
+
+
+CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def controls(value):
+    if isinstance(value, str):
+        if CONTROL.search(value):
+            bad("INVALID_STATE", "Control character in state")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            controls(key)
+            controls(item)
+    elif isinstance(value, list):
+        for item in value:
+            controls(item)
+
+
+def read_regular(path: Path, code):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        bad(code, f"File is missing: {path.name}")
+    except OSError as exc:
+        bad(code, str(exc))
+    if is_link(info) or not stat.S_ISREG(info.st_mode):
+        bad(code, f"File is not a safe regular file: {path.name}")
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        bad(code, str(exc))
+
+
+@contextmanager
+def lock(folder: Path, task):
+    path = folder / f"{task}.lock"
+    # Windows 由系统在最后一个句柄关闭时删除锁，异常退出同样生效。
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if os.name == "nt":
+        flags |= os.O_TEMPORARY
+    else:
+        import fcntl
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError:
+        bad("LOCK_EXISTS", f"Lock exists: {path.name}")
+    except OSError as exc:
+        bad("LOCK_CREATE_FAILED", str(exc))
+    try:
+        if os.name != "nt":
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                info = os.fstat(fd)
+                if info.st_size or not stat.S_ISREG(info.st_mode) or not os.path.samestat(info, path.lstat()):
+                    bad("LOCK_EXISTS", "锁归属不明或路径已变更")
+            except (BlockingIOError, FileNotFoundError):
+                bad("LOCK_EXISTS", "任务正在更新")
+        try:
+            yield
+        finally:
+            if os.name != "nt" and os.path.samestat(info, path.lstat()):
+                path.unlink()
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def report_guard(folder, task, path):
+    """验收和交付按任务及实际报告路径互斥；中断标记只能在核实现场后人工恢复。"""
+    import hashlib
+    from contextlib import ExitStack
+    keys = {str(task).casefold(), path.stem.casefold()}
+    with ExitStack() as stack:
+        for key in sorted(keys):
+            name = hashlib.sha256(key.encode()).hexdigest()[:32]
+            stack.enter_context(lock(folder, f".suite-{name}"))
+        marker = folder / (".suite-" + hashlib.sha256(str(task).casefold().encode()).hexdigest()[:32] + ".running")
+        if link(marker) or marker.exists():
+            bad("CLEANUP_PENDING", f"上轮验收中断，核对进程和数据归属后恢复：{marker}")
+        yield marker

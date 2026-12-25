@@ -1,0 +1,7 @@
+interface:
+  display_name: "LXL 需求与开发闭环"
+  short_description: "显式启动需求澄清、文档和图片分析、授权实现、按风险审查与测试交付"
+  default_prompt: "使用 $lxl-skills 分析当前目录的 Markdown 和图片，用中文说明需求理解、证据、影响范围和建议。"
+
+policy:
+  allow_implicit_invocation: false

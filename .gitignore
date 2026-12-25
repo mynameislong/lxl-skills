@@ -1,0 +1,14 @@
+# Local task state, test evidence and distribution archives
+/.lxl-skills/
+/dist/
+
+# Python caches and environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Local settings
+.env
+.env.*
+!.env.example

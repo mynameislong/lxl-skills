@@ -1,0 +1,2949 @@
+#!/usr/bin/env python3
+"""Functional and acceleration regression tests for lxl-skills."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+SCRIPT = Path(__file__).with_name("checkpoint.py")
+HTTP_SCRIPT = Path(__file__).with_name("http_suite.py")
+SERVICE_SCRIPT = Path(__file__).with_name("service_verify.py")
+
+
+def checkpoint(root, operation, task=None, payload=None, expect_ok=True, extra=None):
+    command = [sys.executable, "-B", str(SCRIPT), operation, "--root", str(root)]
+    if task:
+        command.extend(["--task-id", task])
+    if extra:
+        command.extend(extra)
+    result = subprocess.run(command, input=json.dumps(payload or {}).encode("utf-8"),
+                            capture_output=True, check=False)
+    try:
+        response = json.loads(result.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AssertionError(f"checkpoint output is not JSON: {result.stdout!r}") from exc
+    if expectation := (response.get("ok") is expect_ok):
+        return response
+    raise AssertionError(
+        f"unexpected checkpoint result ({result.returncode}): {response!r}; "
+        f"stderr={result.stderr.decode('utf-8', errors='replace')}")
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def init_task(root, task, files, route="L2"):
+    state = {
+        "task_id": task,
+        "status": "authorized",
+        "route": route,
+        "scan_root": ".",
+        "baseline_type": "non_git",
+        "requirement_revision": 1,
+        "planned_files": files,
+        "test_code_changed": "unknown",
+        "authorization_scope": {"files": files},
+        "authorization_text": "test authorization",
+        "retry_counts": {},
+        "next_action": "requirement review",
+    }
+    response = checkpoint(root, "init", payload={"state": state, "body": "# task\n"})
+    assert response["result"]["kind"] == "v3"
+    state_file = root / ".lxl-skills" / "state" / f"{task}.md"
+    text = state_file.read_text(encoding="utf-8")
+    assert '"baseline_manifest"' not in text
+    assert '"checkpoint_manifest"' not in text
+    assert '"manifest_meta"' in text
+    return response
+
+
+def transition(root, task, expected, target, result, basis=None, changes=None,
+               expect_ok=True):
+    current = checkpoint(root, "status", task)["result"]
+    payload = {
+        "expected_generation": current["generation"],
+        "next_status": target,
+        "evidence": {
+            "completed_stage": current["status"],
+            "result": result,
+            "summary": f"{current['status']} -> {target}",
+            "basis": basis or [],
+            "review_mode": (
+                "independent" if current["status"] in ("reviewing", "test_reviewing", "verifying") else None
+            ),
+        },
+        "changes": changes or {},
+    }
+    assert current["generation"] == expected
+    response = checkpoint(root, "transition", task, payload, expect_ok=expect_ok)
+    if expect_ok:
+        required = response["result"]["required_rules"]
+        assert all(set(row) <= {"path", "sha256", "bytes", "content"} for row in required)
+        assert all("content" not in row for row in required)
+        assert response["result"]["stage_contract"]
+    return response
+
+
+def advance_to_review(root, task, changed_path, test_changed=False, scope=None):
+    transition(root, task, 0, "requirement_reviewing", "passed")
+    transition(root, task, 1, "implementing", "passed")
+    write(root / changed_path, "current implementation\n")
+    changes = {"test_code_changed": test_changed}
+    if scope:
+        changes["authorization_scope"] = scope
+    transition(root, task, 2, "reviewing", "passed", basis=[changed_path],
+               changes=changes)
+
+
+def test_non_git_flow_with_authorization_guard():
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp)
+        write(project / "src/service.cs", "baseline service\n")
+        write(project / "src/server.cs", "baseline server\n")
+        init_task(project, "guard", ["src/service.cs"])
+        transition(project, "guard", 0, "requirement_reviewing", "passed")
+        transition(project, "guard", 1, "implementing", "passed")
+        write(project / "src/service.cs", "service change\n")
+        write(project / "src/server.cs", "server change\n")
+        denied = transition(project, "guard", 2, "reviewing", "passed",
+                            basis=["src/service.cs", "src/server.cs"],
+                            changes={"test_code_changed": False}, expect_ok=False)
+        assert denied["error"]["code"] == "AUTHORIZATION_SCOPE_VIOLATION"
+
+        write(project / "src/server.cs", "baseline server\n")
+        write(project / "src/service.cs", "service change\n")
+        transition(project, "guard", 2, "reviewing", "passed",
+                   basis=["src/service.cs"], changes={"test_code_changed": False})
+        transition(project, "guard", 3, "verifying", "passed", basis=["src/service.cs"])
+        completed = transition(project, "guard", 4, "completed", "passed")
+        assert completed["result"]["status"] == "completed"
+
+
+def test_l2_test_branch():
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp)
+        write(project / "src/service.cs", "baseline service\n")
+        write(project / "tests/service.test.cs", "baseline test\n")
+        init_task(project, "testbranch", ["tests/service.test.cs"])
+        advance_to_review(project, "testbranch", "tests/service.test.cs", test_changed=True)
+        transition(project, "testbranch", 3, "test_preparation", "passed",
+                   basis=["tests/service.test.cs"])
+        transition(project, "testbranch", 4, "test_reviewing", "passed")
+        transition(project, "testbranch", 5, "verifying", "passed",
+                   basis=["tests/service.test.cs"])
+        transition(project, "testbranch", 6, "completed", "passed")
+
+
+def test_non_git_change_detection():
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp)
+        write(project / "a.txt", "a\n")
+        init_task(project, "detect", ["a.txt"])
+        write(project / "a.txt", "changed\n")
+        response = checkpoint(project, "check", "detect", payload={})["result"]
+        assert response["changed_since_checkpoint"] == ["a.txt"]
+        assert not response["manifest_matches_checkpoint"]
+
+
+def run_git(project, *args):
+    result = subprocess.run(["git", "-C", str(project), *args], capture_output=True, check=False)
+    if result.returncode:
+        raise AssertionError(result.stderr.decode("utf-8", errors="replace"))
+    return result.stdout
+
+
+def test_git_incremental_change_detection():
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp)
+        run_git(project, "init", "-q")
+        run_git(project, "config", "user.email", "selftest@example.invalid")
+        run_git(project, "config", "user.name", "lxl selftest")
+        write(project / "src/app.cs", "baseline\n")
+        run_git(project, "add", "src/app.cs")
+        run_git(project, "commit", "-qm", "baseline")
+        state = {
+            "task_id": "gitflow",
+            "status": "authorized",
+            "route": "L1",
+            "scan_root": ".",
+            "baseline_type": "git",
+            "requirement_revision": 1,
+            "planned_files": ["src/app.cs"],
+            "test_code_changed": "unknown",
+            "authorization_scope": {"files": ["src/app.cs"]},
+            "authorization_text": "test authorization",
+            "retry_counts": {},
+            "next_action": "review",
+        }
+        checkpoint(project, "init", payload={"state": state, "body": ""})
+        transition(project, "gitflow", 0, "requirement_reviewing", "passed")
+        transition(project, "gitflow", 1, "implementing", "passed")
+        write(project / "src/app.cs", "changed\n")
+        changed = checkpoint(project, "check", "gitflow", payload={})["result"]
+        assert changed["changed_since_checkpoint"] == ["src/app.cs"]
+        reviewing = transition(project, "gitflow", 2, "reviewing", "passed",
+                               basis=["src/app.cs"])
+        assert reviewing["result"]["manifest_files"] == 1
+        state_text = (project / ".lxl-skills" / "state" / "gitflow.md").read_text(
+            encoding="utf-8")
+        assert len(state_text.encode("utf-8")) < 6000
+
+
+def test_git_clean_status_after_restore():
+    """初始暂存的新增被撤销、旧改动被还原，均会从状态输出中消失。"""
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp)
+        run_git(project, "init", "-q")
+        for file in ("edited.txt", "removed.txt"):
+            write(project / file, "original")
+            run_git(project, "add", file)
+        run_git(project, "-c", "user.name=selftest", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+        write(project / "edited.txt", "user change")
+        run_git(project, "rm", "removed.txt")
+        write(project / "draft.txt", "user draft")
+        run_git(project, "add", "draft.txt")
+        checkpoint(project, "start", payload={
+            "state": {"task_id": "restore", "route": "L1", "authorization_scope": {"files": ["label.txt"]},
+                      "authorization_text": "只改标签"},
+            "evidence": {"authorized": "已授权", "requirement_reviewing": "已复核"}})
+        draft = project / "draft.txt"
+        initial = draft.stat()
+        write(draft, "user DRAFT")
+        os.utime(draft, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+        assert draft.stat().st_size == initial.st_size and draft.stat().st_mtime_ns == initial.st_mtime_ns
+        changed = checkpoint(project, "check", "restore", {})["result"]
+        assert changed["authorization_violations"] == ["draft.txt"]
+        run_git(project, "checkout", "HEAD", "--", "edited.txt", "removed.txt")
+        (project / "draft.txt").unlink()
+        run_git(project, "add", "-u", "--", "draft.txt")
+        check = checkpoint(project, "check", "restore", {})["result"]
+        assert not check["manifest_matches_checkpoint"]
+        assert check["authorization_violations"] == check["changed_since_checkpoint"] == [
+            "draft.txt", "edited.txt", "removed.txt"]
+
+
+def test_git_untracked_delete_and_rule_modes():
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp)
+        run_git(project, "init", "-q")
+        run_git(project, "config", "user.email", "selftest@example.invalid")
+        run_git(project, "config", "user.name", "lxl selftest")
+        write(project / "tracked.cs", "tracked\n")
+        run_git(project, "add", "tracked.cs")
+        run_git(project, "commit", "-qm", "baseline")
+        write(project / "untracked.txt", "temporary\n")
+        state = {
+            "task_id": "untracked",
+            "status": "authorized",
+            "route": "L1",
+            "scan_root": ".",
+            "baseline_type": "git",
+            "requirement_revision": 1,
+            "planned_files": ["tracked.cs", "untracked.txt"],
+            "test_code_changed": "unknown",
+            "authorization_scope": {"files": ["tracked.cs", "untracked.txt"]},
+            "authorization_text": "test authorization",
+            "retry_counts": {},
+            "next_action": "review",
+        }
+        checkpoint(project, "init", payload={"state": state, "body": ""})
+        (project / "untracked.txt").unlink()
+        changed = checkpoint(project, "check", "untracked", payload={})["result"]
+        assert changed["changed_since_checkpoint"] == ["untracked.txt"]
+        write(project / "untracked.txt", "temporary\n")
+
+        current = checkpoint(project, "status", "untracked")["result"]
+        request = {
+            "expected_generation": current["generation"],
+            "next_status": "requirement_reviewing",
+            "evidence": {
+                "completed_stage": "authorized",
+                "result": "passed",
+                "summary": "review",
+                "basis": [],
+            },
+            "changes": {},
+        }
+        compact = checkpoint(project, "transition", "untracked", request)["result"]
+        assert compact["stage_contract"]
+        assert all("content" not in row for row in compact["required_rules"])
+        current = checkpoint(project, "status", "untracked")["result"]
+        request["expected_generation"] = current["generation"]
+        request["evidence"]["completed_stage"] = "requirement_reviewing"
+        request["next_status"] = "implementing"
+        full = checkpoint(project, "transition", "untracked", request,
+                          extra=["--full-rules"])["result"]
+        assert full["required_rules"]
+        assert all("content" in row for row in full["required_rules"])
+
+
+def test_confirmed_baseline_deletion_repair():
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp)
+        run_git(project, "init", "-q")
+        run_git(project, "config", "user.email", "selftest@example.invalid")
+        run_git(project, "config", "user.name", "lxl selftest")
+        write(project / "tracked.cs", "baseline\n")
+        run_git(project, "add", "tracked.cs")
+        run_git(project, "commit", "-qm", "baseline")
+        write(project / "docs/unused.docx", "user document\n")
+        state = {
+            "task_id": "ack-delete",
+            "status": "authorized",
+            "route": "L1",
+            "scan_root": ".",
+            "baseline_type": "git",
+            "requirement_revision": 1,
+            "planned_files": ["tracked.cs"],
+            "test_code_changed": "unknown",
+            "authorization_scope": {"files": ["tracked.cs"]},
+            "authorization_text": "test authorization",
+            "retry_counts": {},
+            "next_action": "review",
+        }
+        checkpoint(project, "init", payload={"state": state, "body": ""})
+        transition(project, "ack-delete", 0, "requirement_reviewing", "passed")
+        transition(project, "ack-delete", 1, "implementing", "passed")
+        write(project / "tracked.cs", "changed\n")
+        (project / "docs/unused.docx").unlink()
+        before = checkpoint(project, "check", "ack-delete", payload={})["result"]
+        assert before["authorization_violations"] == ["docs/unused.docx"]
+
+        current = checkpoint(project, "status", "ack-delete")["result"]
+        repaired = checkpoint(project, "ack-baseline-deletion", "ack-delete", {
+            "expected_generation": current["generation"],
+            "path": "docs/unused.docx",
+            "reason": "用户确认删除无用文档",
+            "user_confirmed": True,
+        })["result"]
+        assert repaired["acknowledged_path"] == "docs/unused.docx"
+        assert repaired["remaining_changes"] == ["tracked.cs"]
+        after = checkpoint(project, "check", "ack-delete", payload={})["result"]
+        assert after["changed_since_checkpoint"] == ["tracked.cs"]
+        assert after["acknowledged_since_checkpoint"] == ["docs/unused.docx"]
+        assert after["authorization_violations"] == []
+        state_text = (project / ".lxl-skills" / "state" / "ack-delete.md").read_text(
+            encoding="utf-8")
+        assert '"baseline_acknowledgements"' in state_text
+        transition(project, "ack-delete", 2, "reviewing", "passed",
+                   basis=["tracked.cs"], changes={"test_code_changed": False})
+
+
+def test_confirmed_baseline_deletion_guards():
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp)
+        run_git(project, "init", "-q")
+        run_git(project, "config", "user.email", "selftest@example.invalid")
+        run_git(project, "config", "user.name", "lxl selftest")
+        write(project / "tracked.cs", "baseline\n")
+        run_git(project, "add", "tracked.cs")
+        run_git(project, "commit", "-qm", "baseline")
+        write(project / "untracked.txt", "temporary\n")
+        state = {
+            "task_id": "ack-guard",
+            "status": "authorized",
+            "route": "L1",
+            "scan_root": ".",
+            "baseline_type": "git",
+            "requirement_revision": 1,
+            "planned_files": ["tracked.cs"],
+            "test_code_changed": "unknown",
+            "authorization_scope": {"files": ["tracked.cs"]},
+            "authorization_text": "test authorization",
+            "retry_counts": {},
+            "next_action": "review",
+        }
+        checkpoint(project, "init", payload={"state": state, "body": ""})
+        current = checkpoint(project, "status", "ack-guard")["result"]
+        existing = checkpoint(project, "ack-baseline-deletion", "ack-guard", {
+            "expected_generation": current["generation"],
+            "path": "untracked.txt",
+            "reason": "test",
+            "user_confirmed": True,
+        }, expect_ok=False)
+        assert existing["error"]["code"] == "BASELINE_FILE_STILL_EXISTS"
+
+        (project / "tracked.cs").unlink()
+        tracked = checkpoint(project, "ack-baseline-deletion", "ack-guard", {
+            "expected_generation": current["generation"],
+            "path": "tracked.cs",
+            "reason": "test",
+            "user_confirmed": True,
+        }, expect_ok=False)
+        assert tracked["error"]["code"] == "BASELINE_NOT_USER_OWNED"
+
+
+def test_git_rename_detection():
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp)
+        run_git(project, "init", "-q")
+        run_git(project, "config", "user.email", "selftest@example.invalid")
+        run_git(project, "config", "user.name", "lxl selftest")
+        write(project / "old.cs", "same content\n")
+        run_git(project, "add", "old.cs")
+        run_git(project, "commit", "-qm", "baseline")
+        state = {
+            "task_id": "rename",
+            "status": "authorized",
+            "route": "L1",
+            "scan_root": ".",
+            "baseline_type": "git",
+            "requirement_revision": 1,
+            "planned_files": ["old.cs", "new.cs"],
+            "test_code_changed": "unknown",
+            "authorization_scope": {"files": ["old.cs", "new.cs"]},
+            "authorization_text": "test authorization",
+            "retry_counts": {},
+            "next_action": "review",
+        }
+        checkpoint(project, "init", payload={"state": state, "body": ""})
+        run_git(project, "mv", "old.cs", "new.cs")
+        changed = checkpoint(project, "check", "rename", payload={})["result"]
+        assert changed["changed_since_checkpoint"] == ["new.cs", "old.cs"]
+
+
+def test_lite_storage():
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp)
+        write(project / "src/service.cs", "before")
+        init_task(project, "lite", ["src/service.cs"], route="L1")
+        advance_to_review(project, "lite", "src/service.cs")
+        review = transition(project, "lite", 3, "verifying", "passed", ["src/service.cs"])
+        assert review["result"]["next_action"] == "completed"
+        transition(project, "lite", 4, "completed", "passed")
+        assert [p.name for p in (project / ".lxl-skills").rglob("*") if p.is_file()] == ["lite.md"]
+
+
+def test_manifest_tamper_is_rejected():
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp)
+        write(project / "a.txt", "a\n")
+        init_task(project, "tamper", ["a.txt"])
+        state = project / ".lxl-skills" / "state" / "tamper.md"
+        text = state.read_text(encoding="utf-8")
+        header, body = text[4:].split("\n---\n", 1)
+        data = json.loads(header)
+        data["manifest_meta"]["baseline"]["entries"]["a.txt"] = "0" * 64
+        write(state, "---\n" + json.dumps(data) + "\n---\n" + body)
+        failed = checkpoint(project, "status", "tamper", expect_ok=False)
+        assert failed["error"]["code"] == "MANIFEST_TAMPERED"
+
+
+def test_auto_transport_and_interrupted_delivery():
+    """同一订单在两种传输下均须同时验证 HTTP 和业务；中断后禁止沿用上轮成功报告。"""
+    import http_suite as http
+    import service_verify as sv
+    from unittest.mock import patch
+    hits = []
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            hits.append(self.path)
+            body = b'{"items":[{"orderNo":"SO-0142"}]}'
+            self.send_response(500 if self.path == "/error" else 200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            write(root / "appsettings.json", "{}")
+            case = dict(id="order", acceptance_id="AC-01", name="订单号核对", mode="read_only",
+                        method="GET", path="/ok", expected={"status": 200, "json_equals": {"items.0.orderNo": "SO-0142"}})
+            suite = dict(task_id="auto-check", requirement_revision=1, config_source="appsettings.json",
+                         report=".lxl-skills/deliveries/auto-check.md", base_url=f"http://127.0.0.1:{server.server_port}")
+            report = root / suite["report"]
+            for mode in ("curl", "auto"):
+                for path, verdict in (("/error", "failed"), ("/ok", "passed")):
+                    task = "auto-check" if path == "/ok" else "auto-error"
+                    suite.update(transport=mode, cases=[dict(case, path=path)], task_id=task,
+                                 report=f".lxl-skills/deliveries/{task}.md")
+                    report = root / suite["report"]
+                    out = http.execute(root, {"suite": suite}, details=True)
+                    assert out["result"] == out["cases"][0]["result"] == verdict, out
+                    body = report.read_text(encoding="utf-8")
+                    assert "SO-0142" in body and ("python-http" in body) == (mode == "auto")
+                    assert ("500" if path == "/error" else "200") in body
+            assert hits == ["/error", "/ok"] * 2
+            assert not http.local_read(suite, dict(case, headers={"Accept": "application/json"}))
+            assert not http.local_read(suite, dict(case, method="POST", mode="write_isolated"))
+            # 用户提供的 Markdown 折叠块不应被识别成用例。
+            suite["delivery"] = "说明" + chr(10) + "<details><summary>备注</summary>正文</details>"
+            out = http.execute(root, {"suite": suite})
+            out = http.execute(root, {"suite": dict(suite, incremental=True, report_sha256=out["report_sha256"])})
+            assert out["passed"] == 1 and out["result"] == "passed"
+            try:
+                http.execute(root, {"suite": dict(suite, report=".lxl-skills/deliveries/other.md")})
+            except http.SuiteError as exc:
+                assert exc.code == "INVALID_REPORT"
+            else:
+                raise AssertionError("同任务更换报告文件未被拒绝")
+            saved = report.read_bytes()
+            # 模拟报告替换前中断；旧文件完好也不能拿它签发本轮交付。
+            with patch.object(http.os, "replace", side_effect=OSError("报告写入中断")):
+                try:
+                    http.execute(root, {"suite": suite})
+                except OSError as exc:
+                    assert "报告写入中断" in str(exc)
+                else:
+                    raise AssertionError("报告写入失败却返回成功")
+            assert report.read_bytes() == saved and len(list(report.parent.glob("*.running"))) == 1
+            overview = checkpoint(root, "status")["result"]
+            assert overview["status"] == "verification_pending" and overview["verification"][0]["task"] == "auto-check"
+            assert overview["verification"][0]["results"] == {"order": "passed"}
+            finish = dict(cleanup="passed", processes="none", ports=[], report_sha256=out["report_sha256"])
+            err = checkpoint(root, "finish-test", "auto-check", finish, expect_ok=False)["error"]
+            assert err["code"] == "CLEANUP_PENDING" and report.read_bytes() == saved, err
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert not thread.is_alive() and sv.inspect_port(server.server_port)["released"]
+
+
+def test_curl_suite_and_report():
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            body = b'{"items":[{"orderNo":"SO-0142"}]}'
+            self.send_response(500 if self.path == "/error" else 200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp)
+            write(project / "appsettings.json", '{"AllowedHosts":"*"}\n')
+            payload = {
+                "suite": {
+                    "base_url": f"http://127.0.0.1:{server.server_port}",
+                    "config_source": "appsettings.json",
+                    "task_id": "http-selftest",
+                    "requirement_revision": 1,
+                    "report": ".lxl-skills/deliveries/http-selftest-测试结果.md",
+                    "evidence_dir": ".lxl-skills/deliveries/http-selftest-evidence",
+                    "max_parallel": 2,
+                    "noproxy": True,
+                    "redact": ["secret-value"],
+                    "cases": [
+                        {
+                            "id": "API-01",
+                            "acceptance_id": "AC-01",
+                            "name": "读取精确订单号",
+                            "mode": "read_only",
+                            "method": "GET",
+                            "path": "/ok",
+                            "headers": {
+                                "Accept": "application/json",
+                                "Authorization": "Bearer secret-value"
+                            },
+                            "expected": {
+                                "status": 200,
+                                "json_equals": {"items.0.orderNo": "SO-0142"},
+                                "text_contains": ["SO-0142"]
+                            }
+                        },
+                        {
+                            "id": "API-02",
+                            "acceptance_id": "AC-02",
+                            "name": "隔离写入回显",
+                            "mode": "write_isolated",
+                            "method": "POST",
+                            "path": "/echo",
+                            "headers": {"Content-Type": "application/json"},
+                            "body": {"token": "secret-value", "value": 1},
+                            "expected": {
+                                "status": 200,
+                                "json_equals": {"value": 1}
+                            }
+                        }
+                    ]
+                }
+            }
+            input_file = project / "suite.json"
+            input_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, "-B", str(HTTP_SCRIPT), "--root", str(project),
+                 "--input", str(input_file)],
+                capture_output=True, check=False,
+                env={**os.environ, "LXL_DEBUG": "1"})
+            try:
+                response = json.loads(result.stdout.decode("utf-8"))
+            except json.JSONDecodeError as exc:
+                raise AssertionError(
+                    result.stderr.decode("utf-8", errors="replace")) from exc
+            assert response["ok"] is True, response
+            assert response["result"]["passed"] == 2
+            report = project / response["result"]["report"]
+            report_text = report.read_text(encoding="utf-8")
+            assert "请求示例" in report_text
+            assert "返回结果" in report_text
+            assert "SO-0142" in report_text
+            assert "secret-value" not in report_text
+            assert "[REDACTED]" in report_text
+            assert list(report.parent.iterdir()) == [report]
+            suite = payload["suite"]
+            suite.pop("evidence_dir")
+            suite["delivery"] = "## 代码审查\n核对请求与回显"
+            original = suite["cases"][1]
+            # 独立的压测计划使用各自任务，避免将订单验收替换成回显用例。
+            for size in (10, 100):
+                suite.update(task_id=f"echo-{size}", report=f".lxl-skills/deliveries/echo-{size}.md")
+                report = project / suite["report"]
+                # 每条回显必须与自己的请求匹配，同时检查重跑后只有一份报告。
+                suite["cases"] = [dict(original, id=f"ECHO-{i}", body={"value": i},
+                                       expected={"status": 200, "json_equals": {"value": i}})
+                                  for i in range(size)]
+                run = subprocess.run([sys.executable, "-B", str(HTTP_SCRIPT), "--root", str(project),
+                                      "--input", "-"], input=json.dumps(payload).encode(),
+                                     capture_output=True, check=True)
+                totals = json.loads(run.stdout)["result"]
+                assert totals["cases"] == []
+                assert totals["passed"] == size and totals["failed"] == totals["skipped"] == 0
+                text = report.read_text(encoding="utf-8")
+                assert text.count("<details>") == size and "核对请求与回显" in text
+                assert all(f"ECHO-{i} " in text for i in range(size))
+                assert {p.name for p in report.parent.rglob("*")} == {"http-selftest-测试结果.md", "echo-10.md"} | ({"echo-100.md"} if size == 100 else set())
+                print(f"PASS {size} curl cases, 1 report, 0 case directories")
+            suite["incremental"] = True
+            suite.pop("delivery")
+            batch = suite["cases"]
+            # HTTP 200 但回显值错误时必须失败，重跑其他项不得把失败抹掉。
+            for index, value, failures in ((0, -1, 1), (1, 1, 1), (0, 0, 0)):
+                suite["report_sha256"] = totals["report_sha256"]
+                suite["cases"] = [dict(batch[index], body={"value": value})]
+                run = subprocess.run([sys.executable, "-B", str(HTTP_SCRIPT), "--root", str(project),
+                                      "--input", "-", "--details"], input=json.dumps(payload).encode(), capture_output=True)
+                response = json.loads(run.stdout)
+                assert response["ok"], response
+                totals = response["result"]
+                assert totals["failed"] == failures and totals["passed"] == 100 - failures, totals
+                assert len(totals["cases"]) == 1
+                text = report.read_text(encoding="utf-8")
+                assert text.count("<details>") == 100 and "核对请求与回显" in text
+                assert {p.name for p in report.parent.rglob("*")} == {"http-selftest-测试结果.md", "echo-10.md"} | ({"echo-100.md"} if size == 100 else set())
+            print("PASS incremental reruns: 99/1, 99/1, 100/0")
+            import http_suite as http
+            suite.pop("incremental")
+            suite.pop("report_sha256")
+            suite["task_id"] = "standalone"
+            suite["report"] = ".lxl-skills/deliveries/standalone.md"
+            rule = {"count": 1, "all": {"orderNo": "SO-0142"}, "unique": "orderNo"}
+            query = dict(id="read", name="读取订单", acceptance_id="AC1", method="GET",
+                         mode="read_only", path="/ok", expected={"status": 200, "lists": {"items": rule}})
+            suite["cases"] = [query, dict(query, id="again", depends_on=["read"])]
+            batch_result = http.execute(project, payload)
+            assert batch_result["passed"] == 2
+            # 响应正文相同，仅 HTTP 状态变化。无效计划连第一条合法请求都不能发出。
+            error_case = dict(query, id="error", path="/error")
+            alternate = dict(suite, task_id="status", report=".lxl-skills/deliveries/status.md")
+            before = list(requests)
+            for field in ("mode", "status"):
+                invalid = dict(error_case, expected=dict(error_case["expected"]))
+                (invalid if field == "mode" else invalid["expected"]).pop(field)
+                try:
+                    http.execute(project, {"suite": dict(alternate, cases=[query, invalid])})
+                except http.SuiteError as exc:
+                    assert exc.code == "INVALID_CASE" and field in str(exc), exc
+                else:
+                    raise AssertionError(f"漏填 {field} 仍执行")
+                assert requests == before and not (project / alternate["report"]).exists()
+            alternate["cases"] = [error_case]
+            failed = http.execute(project, {"suite": alternate})
+            text = (project / alternate["report"]).read_text(encoding="utf8")
+            assert failed["result"] == "failed" and failed["failed"] == 1
+            assert "HTTP 状态码：`500`" in text and "SO-0142" in text
+            error_case["expected"] = dict(query["expected"], status=[500, 503])
+            alternate.update(task_id="expected-error", report=".lxl-skills/deliveries/expected-error.md")
+            accepted = http.execute(project, {"suite": alternate})
+            assert accepted["passed"] == 1
+            old_report = (project / alternate["report"]).read_bytes()
+            alternate.update(requirement_revision=2, report_sha256="0" * 64)
+            try:
+                http.execute(project, {"suite": alternate})
+            except http.SuiteError as exc:
+                assert exc.code == "INVALID_REPORT"
+            else:
+                raise AssertionError("过期摘要不应覆盖原报告")
+            alternate["report_sha256"] = accepted["report_sha256"]
+            assert http.execute(project, {"suite": alternate})["passed"] == 1
+            assert (project / alternate["report"]).with_suffix(".r1.md").read_bytes() == old_report
+            assert b"requirement_revision: 2\n" in (project / alternate["report"]).read_bytes()
+            suite.update(incremental=True, report_sha256=batch_result["report_sha256"], cases=[query])
+            try:
+                http.execute(project, payload)
+            except http.SuiteError as exc:
+                assert exc.code == "INVALID_SUITE" and "again" in str(exc)
+            else:
+                raise AssertionError("漏跑依赖用例")
+            # 此处服务归测试夹具管理，先关闭再验证独立交付。
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+            finish = dict(cleanup="passed", processes="exited", ports=[server.server_port],
+                          report_sha256=batch_result["report_sha256"])
+            for _ in range(2):
+                assert checkpoint(project, "finish-test", "standalone", finish)["result"]["status"] == "completed"
+            text = (project / suite["report"]).read_text(encoding="utf8")
+            assert text.count("## 交付记录") == 1 and text.count("<details>") == 2
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_business_assertions():
+    import http_suite as http
+
+    case = dict(id="orders", name="订单筛选", acceptance_id="AC1", method="GET",
+                path="/ok", mode="read_only", expected={"status": 200})
+    try:
+        http.validate_case(case, {"orders"})
+    except http.SuiteError as exc:
+        assert exc.code == "INVALID_CASE"
+    else:
+        raise AssertionError("仅状态码不能作为业务验收")
+
+    rule = {"count": 2, "all": {"status": "approved"}, "unique": "id"}
+    case["expected"]["lists"] = {"items": rule}
+    http.validate_case(case, {"orders"})
+    first = {"id": 1, "status": "approved"}
+    for second, failures in ((dict(first, id=2), []),
+                             (dict(first, id=2, status="draft"), ["items.1.status"]),
+                             (first, ["items.1.id"])):
+        body = json.dumps({"items": [first, second]})
+        checks = http.evaluate(case, 200, body, 0, "")
+        assert [row["name"] for row in checks if not row["passed"]] == failures, checks
+
+
+def test_http_required_fields():
+    import http_suite as http
+
+    case = dict(id="orders", name="订单筛选", acceptance_id="AC1", method="GET",
+                path="/ok", mode="read_only", expected={"json_equals": {"items.0.orderNo": "SO-0142"}})
+    for status in (None, False, 99, 600, "200", [], [200, True], [200, "500"]):
+        try:
+            http.validate_case(dict(case, expected=dict(case["expected"], status=status)), {"orders"})
+        except http.SuiteError as exc:
+            assert exc.code == "INVALID_CASE" and "status" in str(exc)
+        else:
+            raise AssertionError(f"无效状态码被接受 {status!r}")
+    http.validate_case(dict(case, expected={"status": 204, "empty_body": True}), {"orders"})
+
+
+def test_http_malformed_structures():
+    """错误输入必须在任何请求前返回业务错误，合法断言和依赖保持可用。"""
+    import http_suite as http
+
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp)
+        write(project / "appsettings.json", "{}")
+        case = dict(id="orders", name="订单筛选", acceptance_id="AC1", method="GET",
+                    path="/orders", mode="read_only",
+                    expected={"status": 200, "json_equals": {"items.0.orderNo": "SO-0142"}})
+        suite = dict(base_url="http://127.0.0.1:1", config_source="appsettings.json",
+                     report=".lxl-skills/deliveries/input.md", cases=[case])
+        invalid = [([], "INVALID_INPUT"), ({"suite": []}, "INVALID_SUITE")]
+        for value in ([], {}, None, 1):
+            invalid.append(({"suite": dict(suite, base_url=value)}, "INVALID_SUITE"))
+            invalid.append(({"suite": dict(suite, cases=[dict(case, id=value)])}, "INVALID_CASE"))
+            invalid.append(({"suite": dict(suite, cases=[dict(case, depends_on=[value])])}, "INVALID_CASE"))
+        invalid.extend([
+            ({"suite": dict(suite, base_url="http://[")}, "INVALID_SUITE"),
+            ({"suite": dict(suite, cases=[case, case])}, "INVALID_SUITE"),
+            ({"suite": dict(suite, cases=[None])}, "INVALID_CASE"),
+            ({"suite": dict(suite, cases=[dict(case, expected={"status": 200, "json_equals": {1: True}})])}, "INVALID_CASE"),
+        ])
+        for payload, expected in invalid:
+            try:
+                http.validate_suite(project, payload)
+            except http.SuiteError as exc:
+                assert exc.code == expected, (payload, expected, exc.code)
+            else:
+                raise AssertionError(f"错误输入未被拒绝：{payload!r}")
+        actual = http.validate_suite(project, {"suite": suite})
+        assert actual == suite
+        assert all(row["passed"] for row in http.evaluate(case, 200, '{"items":[{"orderNo":"SO-0142"}]}', 0, ""))
+
+
+def test_shadow_detection_compatibility():
+    """真实 Git 忽略项和受控源码只进入诊断，不影响旧清单和状态字节。"""
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp).resolve()
+        run_git(project, "init", "-q")
+        write(project / ".gitignore", "private/\n")
+        write(project / "src/build/rules.py", "基线规则\n")
+        write(project / "src/main.py", "基线入口\n")
+        write(project / "private/settings.json", '{"environment":"development"}')
+        run_git(project, "add", ".gitignore", "src")
+        state = dict(task_id="shadow", status="authorized", route="L1",
+                     scan_root=".", baseline_type="git", requirement_revision=1,
+                     planned_files=["private/settings.json", "private/new.json"],
+                     test_code_changed="unknown",
+                     authorization_scope={"files": ["private/settings.json", "private/new.json", "src/*"]},
+                     authorization_text="核对开发配置和构建规则", retry_counts={})
+        checkpoint(project, "init", payload={"state": state})
+        path = project / ".lxl-skills/state/shadow.md"
+        before = path.read_bytes()
+        write(project / "private/settings.json", '{"environment":"test"}')
+        write(project / "src/build/rules.py", "修改规则\n")
+        normal = checkpoint(project, "check", "shadow")["result"]
+        detailed = checkpoint(project, "check", "shadow", extra=["--diagnostics"])["result"]
+        diagnostics = detailed.pop("diagnostics")
+        assert detailed == normal, (normal, detailed)
+        assert normal["changed_since_checkpoint"] == []
+        assert normal["manifest_matches_checkpoint"] is True
+        shadow = diagnostics["shadow_detection"]
+        assert shadow["mode"] == "shadow" and shadow["affects_decision"] is False
+        observations = {row["path"]: row["observation"] for row in shadow["paths"]}
+        assert observations == {"private/new.json": "missing_without_baseline",
+                                "private/settings.json": "present_without_baseline",
+                                "src/build/rules.py": "present_without_baseline"}, observations
+        assert all(value >= 0 for value in diagnostics["timing_ms"].values())
+        assert path.read_bytes() == before
+        (project / "private/settings.json").unlink()
+        deleted = checkpoint(project, "check", "shadow", extra=["--diagnostics"])["result"]
+        rows = deleted["diagnostics"]["shadow_detection"]["paths"]
+        assert next(row for row in rows if row["path"] == "private/settings.json")["observation"] == "missing_without_baseline"
+        assert path.read_bytes() == before
+
+
+def test_install_recovery_diagnostics():
+    """只读诊断必须保留未知锁和暂存备份，不触发安装或恢复。"""
+    if os.name != "nt":
+        print("SKIP Windows 安装诊断：当前宿主不是 Windows")
+        return
+    installer = SCRIPT.with_name("install.ps1")
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp)
+        claude = project / "claude-skills"
+        codex = project / "codex-skills"
+        maintenance = project / "claude-skills.lxl-skills-backups"
+        lock_path = maintenance / "install.lock"
+        staged = maintenance / "interrupted/new/receipt.txt"
+        backup = maintenance / "interrupted/previous/receipt.txt"
+        write(lock_path, "未知操作锁，保留现场")
+        write(staged, "待核实暂存")
+        write(backup, "待核实备份")
+        before = {path: path.read_bytes() for path in (lock_path, staged, backup)}
+        command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                   "-File", str(installer), "-Doctor",
+                   "-ClaudeDir", str(claude), "-CodexDir", str(codex)]
+        result = subprocess.run(command, capture_output=True, check=False, timeout=60)
+        output = result.stdout.decode("utf-8", errors="replace")
+        assert result.returncode != 0, "缺失安装不能被诊断为健康"
+        for expected in (str(lock_path), str(staged.parent), str(backup.parent)):
+            assert expected in output, (expected, output, result.stderr)
+        assert {path: path.read_bytes() for path in before} == before
+        assert not claude.exists() and not codex.exists()
+
+
+def test_review_risk():
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp).resolve()
+        for task in ("normal", "high", "unspecified"):
+            state = dict(task_id=task, route="L2", authorization_scope={"files": ["label.txt"]},
+                         authorization_text="调整标题")
+            if task != "unspecified":
+                state["review_risk"] = task
+            start = checkpoint(project, "start", payload=dict(state=state, evidence=dict(
+                authorized="确认文件范围", requirement_reviewing="复核标题")))["result"]
+            assert start["code_review"] == ("self" if task == "normal" else "independent")
+            write(project / "label.txt", task)
+            review = dict(result="passed", summary="核对标题", basis=["label.txt"],
+                          quality="passed", review_mode="self")
+            request = dict(expected_generation=start["generation"], test_code_changed=False,
+                           evidence=dict(implementing="更新标题", reviewing=review))
+            if task != "normal":
+                rejected = checkpoint(project, "review", task, request, expect_ok=False)
+                assert rejected["error"]["code"] == "INVALID_EVIDENCE"
+                review["review_mode"] = "independent"
+            result = checkpoint(project, "review", task, request)["result"]
+            assert result["status"] == "verifying"
+            assert (project / "label.txt").read_text(encoding="utf8") == task
+            verify = dict(result="passed", summary="标题与预期一致", review_mode="self")
+            finish = dict(expected_generation=result["generation"], evidence=dict(verifying=verify),
+                          cleanup="passed", processes="none", ports=[], report="核对标题")
+            rejected = checkpoint(project, "finish", task, finish, expect_ok=False)
+            assert rejected["error"]["code"] == "INVALID_EVIDENCE"
+            verify["review_mode"] = "automated"
+            if task != "normal":
+                rejected = checkpoint(project, "finish", task, finish, expect_ok=False)
+                assert rejected["error"]["code"] == "INVALID_EVIDENCE"
+                verify["review_mode"] = "independent"
+            assert checkpoint(project, "finish", task, finish)["result"]["status"] == "completed"
+
+
+def test_resume_and_escalate():
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp).resolve()
+        task = "resume-review"
+        state = dict(task_id=task, route="L2", review_risk="normal",
+                     authorization_scope={"files": ["label.txt"]}, authorization_text="更新标题")
+        result = checkpoint(project, "start", payload=dict(state=state, evidence=dict(
+            authorized="授权标题", requirement_reviewing="范围明确")))["result"]
+        write(project / "label.txt", "首页")
+        result = checkpoint(project, "review", task, dict(expected_generation=result["generation"],
+            test_code_changed=False, evidence=dict(implementing="更新标题", reviewing=dict(
+                result="blocked", summary="等待确认关联页面"))))["result"]
+        assert result["status"] == "blocked"
+        result = checkpoint(project, "transition", task, dict(expected_generation=result["generation"],
+            next_status="reviewing", evidence=dict(completed_stage="blocked", result="resumed",
+                                                   summary="关联页面已确认")))["result"]
+        review = dict(result="passed", summary="核对标题", quality="passed", basis=["label.txt"], review_mode="self")
+        result = checkpoint(project, "review", task, dict(expected_generation=result["generation"],
+            evidence=dict(reviewing=review)))["result"]
+        assert result["status"] == "verifying" and result["verification"] == "automated"
+        result = checkpoint(project, "finish", task, dict(expected_generation=result["generation"],
+            escalate_reason="发现跨角色可见性影响"))["result"]
+        assert result["status"] == "implementing" and result["verification"] == "independent"
+        saved = (project / ".lxl-skills/state/resume-review.md").read_text(encoding="utf8")
+        assert json.loads(saved.split("---")[1])["retry_counts"] == {}
+        request = dict(expected_generation=result["generation"], test_code_changed=False,
+                       evidence=dict(implementing="重新核对", reviewing=review))
+        assert checkpoint(project, "review", task, request, False)["error"]["code"] == "INVALID_EVIDENCE"
+        review["review_mode"] = "independent"
+        result = checkpoint(project, "review", task, request)["result"]
+        assert result["status"] == "verifying" and result["code_review"] == "independent"
+
+
+def test_lock_recovery():
+    import checkpoint as cp
+    with tempfile.TemporaryDirectory() as temp:
+        folder = Path(temp)
+        code = """import checkpoint, sys, os
+from pathlib import Path
+with checkpoint.lock(Path(sys.argv[1]), 'active'):
+    print('ready', flush=True)
+    sys.stdin.readline()
+    os._exit(17)
+"""
+        with subprocess.Popen([sys.executable, "-B", "-c", code, temp], cwd=SCRIPT.parent,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+            try:
+                assert child.stdout.readline().strip() == b"ready"
+                try:
+                    with cp.lock(folder, "active"):
+                        raise AssertionError("抢占了活跃锁")
+                except cp.StateError as exc:
+                    assert exc.code == "LOCK_EXISTS", exc
+            finally:
+                child.communicate(b"exit\n", timeout=5)
+            assert child.returncode == 17
+        with cp.lock(folder, "active"):
+            assert (folder / "active.lock").exists()
+        assert not (folder / "active.lock").exists()
+
+
+def test_changed_verification():
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp).resolve()
+        task = "title-change"
+        state = dict(task_id=task, route="L2", review_risk="normal",
+                     authorization_scope={"files": ["label.txt"]}, authorization_text="调整标题")
+        result = checkpoint(project, "start", payload=dict(state=state, evidence=dict(
+            authorized="已授权", requirement_reviewing="仅修改标题")))["result"]
+
+        def step(operation, expected, **payload):
+            nonlocal result
+            payload["expected_generation"] = result["generation"]
+            response = checkpoint(project, operation, task, payload, expect_ok=expected.islower())
+            if "error" in response:
+                assert response["error"]["code"] == expected, response
+            else:
+                result = response["result"]
+                assert result["status"] == expected, result
+
+        review = dict(result="passed", quality="passed", basis=["label.txt"], review_mode="self", summary="核对标题")
+        write(project / "label.txt", "首页")
+        for action in ("repair_required", "blocked", "cancelled"):
+            step("review", "verifying", test_code_changed=False, evidence=dict(implementing="更新标题", reviewing=review))
+            write(project / "label.txt", "首页-" + action)
+            step("finish", "STALE_STAGE_EVIDENCE", evidence=dict(verifying=dict(
+                result="passed", review_mode="automated", summary="沿用原验收")))
+            if action == "cancelled":
+                step("transition", "cancelled", next_status="cancelled", evidence=dict(
+                    completed_stage="verifying", result=action, summary="取消任务"))
+            elif action == "blocked":
+                step("finish", "blocked", evidence=dict(verifying=dict(result=action, summary="等待核对")))
+                resume = dict(completed_stage="blocked", result="resumed", summary="确认本任务修改")
+                step("transition", "STALE_STAGE_EVIDENCE", next_status="verifying", evidence=resume)
+                step("transition", "implementing", next_status="implementing", evidence=resume)
+            else:
+                repair = dict(verifying=dict(result=action, cause="标题后缀缺失", summary="已核对修改归属"))
+                extra = project / "other.txt"
+                write(extra, "越界")
+                step("finish", "AUTHORIZATION_SCOPE_VIOLATION", evidence=repair)
+                extra.unlink()
+                step("finish", "implementing", evidence=repair)
+
+
+def test_reauthorization():
+    """沿用标题修改样例，验证复审前原修改不丢失、额外文件不能抢跑。"""
+    import checkpoint as cp
+
+    for stage in ("implementing", "reviewing", "test_preparation", "test_reviewing", "verifying"):
+        cp.transition_allowed(dict(status=stage, route="L2"), "awaiting_confirmation", "needs_confirmation")
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp).resolve()
+        task = "title-change"
+        state = dict(task_id=task, route="L2", review_risk="normal",
+                     authorization_scope={"files": ["label.txt"]}, authorization_text="调整标题")
+        result = checkpoint(project, "start", payload=dict(state=state, evidence=dict(
+            authorized="已授权", requirement_reviewing="仅修改标题")))["result"]
+        write(project / "label.txt", "首页")
+        extra = project / "other.txt"
+        write(extra, "未获授权")
+        rejected = transition(project, task, result["generation"], "awaiting_confirmation",
+                              "needs_confirmation", expect_ok=False)
+        assert rejected["error"]["code"] == "AUTHORIZATION_SCOPE_VIOLATION"
+        extra.unlink()
+        review = dict(result="passed", quality="passed", basis=["label.txt"], review_mode="self", summary="复核标题")
+        result = checkpoint(project, "review", task, dict(expected_generation=2, test_code_changed=False,
+                            evidence=dict(implementing="更新标题", reviewing=review)))["result"]
+        assert result["status"] == "verifying"
+        waiting = transition(project, task, 4, "awaiting_confirmation", "needs_confirmation")["result"]
+        assert waiting["pending_renewal"] and waiting["test_code_changed"] == "unknown"
+        assert waiting["changed_files"] == ["label.txt"]
+        renewed = dict(requirement_revision=2, authorization_text="同步两个页面的标题",
+                       authorization_scope={"files": ["label.txt", "other.txt"]})
+
+        def deny(changes, code):
+            response = transition(project, task, 5, "requirement_reviewing", "confirmed",
+                                  changes=changes, expect_ok=False)
+            assert response["error"]["code"] == code, response
+
+        deny({}, "AUTHORIZATION_REQUIRED")
+        deny(dict(renewed, requirement_revision=1), "AUTHORIZATION_IMMUTABLE")
+        deny(dict(renewed, authorization_scope={"files": ["other.txt"]}), "AUTHORIZATION_SCOPE_VIOLATION")
+        write(extra, "首页")
+        deny(renewed, "UNEXPECTED_EARLY_CHANGE")
+        extra.unlink()
+        current = transition(project, task, 5, "requirement_reviewing", "confirmed", changes=renewed)["result"]
+        assert current["requirement_revision"] == 2 and not current["pending_renewal"]
+        assert current["manifest_sha256"] == waiting["manifest_sha256"]
+        state_path = project / ".lxl-skills" / "state" / (task + ".md")
+        saved = cp.parse_state_bytes(state_path.read_bytes(), task, project)[0][0]
+        assert saved["stage_evidence"][-1]["prior_authorization"]["authorization_scope"] == state["authorization_scope"]
+        assert saved["authorization_scope"] == renewed["authorization_scope"]
+        transition(project, task, 6, "implementing", "passed")
+        write(extra, "首页")
+        request = dict(expected_generation=7, test_code_changed=False,
+                       evidence=dict(implementing="同步标题", reviewing=review))
+        rejected = checkpoint(project, "review", task, request, expect_ok=False)
+        assert rejected["error"]["code"] == "INCOMPLETE_REVIEW_SCOPE"
+        review["basis"].append("other.txt")
+        reviewed = checkpoint(project, "review", task, request)["result"]
+        assert reviewed["changed_files"] == ["label.txt", "other.txt"]
+        assert all((project / name).read_text(encoding="utf8") == "首页" for name in review["basis"])
+        done = checkpoint(project, "finish", task, dict(expected_generation=reviewed["generation"],
+            evidence=dict(verifying=dict(result="passed", review_mode="automated", summary="两个标题相同")),
+            cleanup="passed", processes="none", ports=[], report="两个标题均为首页"))["result"]
+        assert done["status"] == "completed" and not state_path.exists()
+        assert "两个标题均为首页" in Path(done["report"]).read_text(encoding="utf8")
+
+
+def test_batch_limits():
+    import http_suite as http
+    import checkpoint as cp
+    paths = []
+    release = threading.Event()
+    next_request = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            paths.append(self.path)
+            if self.path == "/hold" and not next_request.wait(4):
+                return
+            if self.path == "/last":
+                next_request.set()
+            if self.path == "/slow":
+                release.wait(5)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"title":"Home"}')
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp).resolve()
+            write(project / "appsettings.json", "{}")
+            cases = [dict(id=name, name=name, acceptance_id=name, mode="read_only", method="GET",
+                          path="/" + name, expected=dict(status=200, json_equals={"title": "Home"}))
+                     for name in ("first", "slow", "last")]
+            suite = dict(base_url=f"http://127.0.0.1:{server.server_port}", noproxy=True, cases=cases,
+                         config_source="appsettings.json", report=".lxl-skills/deliveries/limits.md",
+                         batch_timeout_seconds=1, max_parallel=1)
+            totals = http.execute(project, dict(suite=suite), details=True)
+            assert paths == ["/first", "/slow"], paths
+            assert [row["result"] for row in totals["cases"]] == ["passed", "failed", "skipped"], totals
+            assert "整批超时" in (project / suite["report"]).read_text(encoding="utf8")
+            release.set()
+            paths.clear()
+            cases[1]["path"] = "/hold"
+            suite.update(batch_timeout_seconds=10, max_parallel=2)
+            totals = http.execute(project, dict(suite=suite))
+            assert totals["passed"] == 3 and totals["cases"] == [], totals
+            paths.clear()
+            cases[0]["expected"]["json_equals"]["title"] = "Other"
+            cases[1]["depends_on"] = ["first"]
+            cases[2]["depends_on"] = ["slow"]
+            suite["batch_timeout_seconds"] = 10
+            totals = http.execute(project, dict(suite=suite))
+            assert paths == ["/first"] and totals["failed"] == 1 and totals["skipped"] == 2, totals
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    cp.check_cleanup(dict(cleanup="passed", processes="exited", ports=[server.server_port]))
+
+
+def test_compact_flow():
+    import checkpoint as cp
+    from argparse import Namespace
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp).resolve()
+        args = Namespace(root=str(project), full_rules=False)
+        folder = project / ".lxl-skills"
+        reports = folder / "deliveries"
+        write(reports / "manual.md", "用户资料")
+        write(project / "label.txt", "首页")
+        passed = {"result": "passed", "summary": "核对页面标题"}
+        review = dict(passed, quality="passed", basis=["label.txt"], review_mode="independent")
+        evidence = dict(authorized=passed, requirement_reviewing=passed, implementing=passed,
+                        reviewing=review, verifying=dict(passed, review_mode="independent"))
+        request = dict(evidence=evidence, test_code_changed=False, cleanup="passed",
+                       processes="none", ports=[], report="标题与预期一致")
+
+        def reject(code):
+            try:
+                cp.op_transition(args)
+            except cp.StateError as error:
+                assert error.code == code, error
+                return
+            raise AssertionError(code)
+
+        with patch.object(cp, "input_json", return_value=request):
+            for route in ("L1", "L2"):
+                for index in range(100):
+                    task = f"{route}-{index:03}"
+                    args.task_id = task
+                    args.operation = "start"
+                    request["state"] = dict(task_id=task, route=route, status="authorized",
+                        test_code_changed="unknown", requirement_revision=1,
+                        authorization_scope={"files": ["label.txt"]}, authorization_text="调整标题")
+                    request["expected_generation"] = cp.op_init(args)["generation"]
+                    write(project / "label.txt", task)
+                    args.operation = "review" if route == "L2" else "finish"
+                    if index == 0:
+                        review.pop("quality")
+                        reject("QUALITY_REQUIRED")
+                        review["quality"] = "passed"
+                    if route == "L2":
+                        if index == 1:
+                            for stage in ("reviewing", "verifying"):
+                                if stage == "verifying":
+                                    request["expected_generation"] = cp.op_transition(args)["generation"]
+                                    args.operation = "finish"
+                                original = evidence[stage]
+                                evidence[stage] = dict(original, result="repair_required", cause="标题错误")
+                                result = cp.op_transition(args)
+                                assert result["status"] == "implementing"
+                                request["expected_generation"] = result["generation"]
+                                evidence[stage] = original
+                                args.operation = "review"
+                                write(project / "label.txt", task + stage)
+                        request["expected_generation"] = cp.op_transition(args)["generation"]
+                        args.operation = "finish"
+                        if index == 0:
+                            request.pop("report")
+                            reject("INVALID_REPORT")
+                            request["report"] = "标题与预期一致"
+                            with cp.socket.socket() as listener:
+                                listener.bind(("127.0.0.1", 0))
+                                listener.listen()
+                                request.update(ports=[listener.getsockname()[1]], processes="exited")
+                                reject("CLEANUP_PENDING")
+                    if route == "L2" and index == 2:
+                        with patch.object(cp.delivery, "prune_reports", side_effect=PermissionError):
+                            try:
+                                cp.op_transition(args)
+                            except PermissionError:
+                                assert (folder / "state" / f"{task}.md").exists()
+                            else:
+                                raise AssertionError("未触发报告保留失败场景")
+                        before = (reports / f"{task}.md").read_bytes()
+                    assert cp.op_transition(args)["status"] == "completed"
+                    if route == "L2" and index == 2:
+                        assert before == (reports / f"{task}.md").read_bytes()
+                    request.update(ports=[], processes="none")
+                    assert not list((folder / "state").iterdir())
+                if route == "L1":
+                    assert list(reports.iterdir()) == [reports / "manual.md"]
+        assert {p.stem for p in reports.iterdir()} == {"manual", *(f"L2-{i:03}" for i in range(90, 100))}
+        assert (reports / "manual.md").read_text(encoding="utf8") == "用户资料"
+        latest = (reports / "L2-099.md").read_text(encoding="utf8").splitlines()[0]
+        assert latest.startswith(f"<!-- lxl-{cp.REPORT_VERSION} "), latest
+
+
+def test_report_version_matches_skill():
+    import checkpoint as cp
+    version = (Path(__file__).resolve().parents[1] / "SKILL.md").read_text(
+        encoding="utf8").split('version: "', 1)[1].split('"', 1)[0]
+    assert cp.REPORT_VERSION == version.split("-", 1)[0], (cp.REPORT_VERSION, version)
+    root = SCRIPT.resolve().parents[1]
+    title = (root / "lxl_skills_v2_0.md").read_text(encoding="utf8").splitlines()[0]
+    changes = (root / "CHANGELOG.md").read_text(encoding="utf8").splitlines()
+    latest = next(line for line in changes if line.startswith("| 2."))
+    assert title.split()[2] == version and latest.split("|")[1].strip() == version
+    package = set((root / "scripts/package.txt").read_text(encoding="utf8").splitlines())
+    for module in (root / "scripts/lxl_checkpoint").glob("*.py"):
+        assert module.relative_to(root).as_posix() in package, module
+
+
+def test_install_backup_folding_and_prune():
+    """Doctor 折叠超过 3 条的历史备份；PruneBackups 仅清理合规纯 previous 批次，保留中断现场和未知目录。"""
+    if os.name != "nt":
+        print("SKIP Windows 备份治理：当前宿主不是 Windows")
+        return
+    installer = SCRIPT.with_name("install.ps1")
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp)
+        claude = project / "claude-skills"
+        codex = project / "codex-skills"
+        maint = project / "claude-skills.lxl-skills-backups"
+        standard = [
+            "20261210T010000Z-11111111aaaaaaaa",
+            "20261211T010000Z-22222222bbbbbbbb",
+            "20261212T010000Z-33333333cccccccc",
+            "20261213T010000Z-44444444dddddddd",
+            "20261214T010000Z-55555555eeeeeeee",
+        ]
+        for name in standard:
+            write(maint / name / "previous/marker.txt", name)
+        interrupted = maint / "20261215T010000Z-66666666ffffffff"
+        write(interrupted / "new/staged.txt", "staged")
+        write(interrupted / "previous/prev.txt", "prev")
+        foreign = maint / "manual-backup"
+        write(foreign / "previous/keep.txt", "keep")
+
+        # Doctor 默认只展示最近 3 条 previous，但展示全部 new，并提示折叠数量
+        doc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", str(installer), "-Doctor",
+             "-ClaudeDir", str(claude), "-CodexDir", str(codex)],
+            capture_output=True, check=False, timeout=60,
+        )
+        doc_out = doc.stdout.decode("utf-8", errors="replace")
+        assert str(interrupted / "new") in doc_out, doc_out
+        assert "历史备份未展开" in doc_out, doc_out
+
+        # DryRun 预览不删除任何文件
+        dry = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", str(installer), "-PruneBackups", "-Keep", "2", "-DryRun",
+             "-ClaudeDir", str(claude), "-CodexDir", str(codex)],
+            capture_output=True, check=False, timeout=60,
+        )
+        assert dry.returncode == 0, dry.stderr.decode("utf-8", errors="replace")
+        for name in standard:
+            assert (maint / name).exists()
+
+        # 正式清理保留最新 2 份标准批次，删除最旧 3 份，绝不碰中断现场和未知目录
+        pruned = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-File", str(installer), "-PruneBackups", "-Keep", "2",
+             "-ClaudeDir", str(claude), "-CodexDir", str(codex)],
+            capture_output=True, check=False, timeout=60,
+        )
+        assert pruned.returncode == 0, pruned.stderr.decode("utf-8", errors="replace")
+        for name in standard[:3]:
+            assert not (maint / name).exists(), f"应清理旧备份 {name}"
+        for name in standard[3:]:
+            assert (maint / name).exists(), f"应保留最新备份 {name}"
+        assert (interrupted / "new/staged.txt").exists() and (interrupted / "previous/prev.txt").exists()
+        assert (foreign / "previous/keep.txt").exists()
+
+
+def test_http_extract_and_cleanup():
+    """提取变量自动脱敏；业务中途失败时，已成功的创建仍由独立 cleanup 清理；创建失败则跳过清理。"""
+    created_items = {}
+    deleted_items = []
+    secret_token = "tok_super_secret_987654"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send(self, code, payload):
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length) if length else b""
+            if self.path == "/login":
+                self._send(200, {"ok": True, "data": {"token": secret_token}})
+            elif self.path == "/items":
+                if self.headers.get("Authorization") != f"Bearer {secret_token}":
+                    self._send(401, {"ok": False})
+                    return
+                item_id = "ord-42"
+                created_items[item_id] = True
+                self._send(201, {"ok": True, "data": {"id": item_id}})
+            elif self.path == "/items-fail":
+                self._send(500, {"ok": False, "error": "boom"})
+            else:
+                self._send(404, {"ok": False})
+
+        def do_GET(self):
+            if self.path.startswith("/items/"):
+                # 故意返回错误业务字段，制造中途断言失败
+                self._send(200, {"ok": True, "status": "unexpected"})
+            else:
+                self._send(404, {"ok": False})
+
+        def do_DELETE(self):
+            if self.path.startswith("/items/"):
+                if self.headers.get("Authorization") != f"Bearer {secret_token}":
+                    self._send(401, {"ok": False})
+                    return
+                item_id = self.path.split("/")[-1]
+                deleted_items.append(item_id)
+                created_items.pop(item_id, None)
+                self._send(200, {"ok": True, "deleted": item_id})
+            else:
+                self._send(404, {"ok": False})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp).resolve()
+            write(project / "appsettings.json", "{}")
+            # 场景 A：login -> create -> query(失败) -> cleanup 依然执行并脱敏 token
+            suite_a = {
+                "suite": {
+                    "base_url": base_url,
+                    "config_source": "appsettings.json",
+                    "report": ".lxl-skills/deliveries/extract-a.md",
+                    "noproxy": True,
+                    "cases": [
+                        {
+                            "id": "login", "acceptance_id": "AC-1", "name": "登录",
+                            "method": "POST", "path": "/login", "mode": "read_only",
+                            "extract": {"token": "data.token"},
+                            "expected": {"status": 200, "json_equals": {"ok": True}},
+                        },
+                        {
+                            "id": "create", "acceptance_id": "AC-2", "name": "创建",
+                            "method": "POST", "path": "/items", "mode": "write_isolated",
+                            "depends_on": ["login"],
+                            "headers": {"Authorization": "Bearer {{login.token}}"},
+                            "extract": {"id": "data.id"},
+                            "expected": {"status": 201, "json_equals": {"ok": True}},
+                        },
+                        {
+                            "id": "query", "acceptance_id": "AC-3", "name": "查询失败",
+                            "method": "GET", "path": "/items/{{create.id}}", "mode": "dependent",
+                            "depends_on": ["create"],
+                            "expected": {"status": 200, "json_equals": {"status": "ready"}},
+                        },
+                    ],
+                    "cleanup": [
+                        {
+                            "id": "clean_item", "acceptance_id": "CL-1", "name": "删除测试单",
+                            "method": "DELETE", "path": "/items/{{create.id}}", "mode": "write_isolated",
+                            "run_if_passed": ["login", "create"],
+                            "headers": {"Authorization": "Bearer {{login.token}}"},
+                            "expected": {"status": 200, "json_equals": {"ok": True}},
+                        },
+                    ],
+                }
+            }
+            res_a = subprocess.run(
+                [sys.executable, "-B", str(HTTP_SCRIPT), "--root", str(project), "--input", "-", "--details"],
+                input=json.dumps(suite_a).encode("utf-8"), capture_output=True, check=False,
+            )
+            out_a = json.loads(res_a.stdout.decode("utf-8"))
+            assert out_a["ok"] is True, out_a
+            assert out_a["result"]["result"] == "failed"
+            assert out_a["result"]["cleanup"] == {"passed": 1, "failed": 0, "skipped": 0}
+            assert deleted_items == ["ord-42"] and not created_items
+            report_text = (project / ".lxl-skills/deliveries/extract-a.md").read_text(encoding="utf-8")
+            assert secret_token not in report_text, "敏感提取 token 不得泄漏到报告"
+            assert "## 清理结果" in report_text
+
+            # 场景 B：创建失败时，清理必须自动跳过，不发送 DELETE
+            deleted_items.clear()
+            suite_b = {
+                "suite": {
+                    "base_url": base_url,
+                    "config_source": "appsettings.json",
+                    "report": ".lxl-skills/deliveries/extract-b.md",
+                    "noproxy": True,
+                    "cases": [
+                        {
+                            "id": "create_bad", "acceptance_id": "AC-1", "name": "创建失败",
+                            "method": "POST", "path": "/items-fail", "mode": "write_isolated",
+                            "extract": {"id": "data.id"},
+                            "expected": {"status": 201, "json_equals": {"ok": True}},
+                        },
+                    ],
+                    "cleanup": [
+                        {
+                            "id": "clean_bad", "acceptance_id": "CL-1", "name": "不应触发清理",
+                            "method": "DELETE", "path": "/items/{{create_bad.id}}", "mode": "write_isolated",
+                            "run_if_passed": ["create_bad"],
+                            "expected": {"status": 200, "json_equals": {"ok": True}},
+                        },
+                    ],
+                }
+            }
+            res_b = subprocess.run(
+                [sys.executable, "-B", str(HTTP_SCRIPT), "--root", str(project), "--input", "-"],
+                input=json.dumps(suite_b).encode("utf-8"), capture_output=True, check=False,
+            )
+            out_b = json.loads(res_b.stdout.decode("utf-8"))
+            assert out_b["ok"] is True and out_b["result"]["cleanup"]["skipped"] == 1
+            assert deleted_items == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_http_base_suite_and_export():
+    """通过时导出脱敏套件并支持 --base-suite 合并运行；失败时不导出。"""
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            code = 200 if self.path in ("/ping", "/extra") else 500
+            raw = json.dumps({"ok": code == 200, "path": self.path}).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp).resolve()
+            write(project / "appsettings.json", "{}")
+            literal_secret = "Bearer literal_secret_xyz"
+            suite1 = {
+                "suite": {
+                    "base_url": base_url,
+                    "config_source": "appsettings.json",
+                    "report": ".lxl-skills/deliveries/export-1.md",
+                    "noproxy": True,
+                    "redact": ["custom_secret_val"],
+                    "cases": [
+                        {
+                            "id": "ping", "acceptance_id": "AC-1", "name": "健康检查",
+                            "method": "GET", "path": "/ping", "mode": "read_only",
+                            "headers": {"Authorization": literal_secret, "X-Trace": "custom_secret_val"},
+                            "expected": {"status": 200, "json_equals": {"ok": True}},
+                        },
+                    ],
+                }
+            }
+            r1 = subprocess.run(
+                [sys.executable, "-B", str(HTTP_SCRIPT), "--root", str(project), "--input", "-",
+                 "--export-suite", ".lxl-skills/suites/base.json"],
+                input=json.dumps(suite1).encode("utf-8"), capture_output=True, check=False,
+            )
+            o1 = json.loads(r1.stdout.decode("utf-8"))
+            assert o1["ok"] is True and o1["result"]["exported_suite"] == ".lxl-skills/suites/base.json", o1
+            exported_text = (project / ".lxl-skills/suites/base.json").read_text(encoding="utf-8")
+            assert literal_secret not in exported_text and "custom_secret_val" not in exported_text
+            assert "[REDACTED]" in exported_text
+
+            # 合并 base-suite 与新增用例一起执行
+            suite2 = {
+                "suite": {
+                    "base_url": base_url,
+                    "config_source": "appsettings.json",
+                    "report": ".lxl-skills/deliveries/export-2.md",
+                    "noproxy": True,
+                    "cases": [
+                        {
+                            "id": "extra", "acceptance_id": "AC-2", "name": "增量用例",
+                            "method": "GET", "path": "/extra", "mode": "read_only",
+                            "expected": {"status": 200, "json_equals": {"ok": True}},
+                        },
+                    ],
+                }
+            }
+            r2 = subprocess.run(
+                [sys.executable, "-B", str(HTTP_SCRIPT), "--root", str(project), "--input", "-",
+                 "--base-suite", ".lxl-skills/suites/base.json"],
+                input=json.dumps(suite2).encode("utf-8"), capture_output=True, check=False,
+            )
+            o2 = json.loads(r2.stdout.decode("utf-8"))
+            assert o2["ok"] is True and o2["result"]["passed"] == 2 and o2["result"]["failed"] == 0, o2
+
+            # 失败时不得写入导出套件
+            suite3 = {
+                "suite": {
+                    "base_url": base_url,
+                    "config_source": "appsettings.json",
+                    "report": ".lxl-skills/deliveries/export-3.md",
+                    "noproxy": True,
+                    "cases": [
+                        {
+                            "id": "bad", "acceptance_id": "AC-3", "name": "失败用例",
+                            "method": "GET", "path": "/fail", "mode": "read_only",
+                            "expected": {"status": 200, "json_equals": {"ok": True}},
+                        },
+                    ],
+                }
+            }
+            r3 = subprocess.run(
+                [sys.executable, "-B", str(HTTP_SCRIPT), "--root", str(project), "--input", "-",
+                 "--export-suite", ".lxl-skills/suites/should-not-exist.json"],
+                input=json.dumps(suite3).encode("utf-8"), capture_output=True, check=False,
+            )
+            o3 = json.loads(r3.stdout.decode("utf-8"))
+            assert o3["ok"] is True and o3["result"]["exported_suite"] is None
+            assert not (project / ".lxl-skills/suites/should-not-exist.json").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_status_overview_and_profile():
+    """status 省略 task-id 返回多任务与锁总览；profile 支持授权写入与过期检测。"""
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp).resolve()
+        write(project / "src/app.py", "print('ok')\n")
+        write(project / "appsettings.json", "{}")
+
+        # 空项目 status 总览与缺失 profile
+        empty = checkpoint(project, "status")["result"]
+        assert empty["kind"] == "overview" and empty["status"] == "no_active_task"
+        assert empty["profile"] == {"present": False, "stale": False}
+        missing_prof = checkpoint(project, "profile")["result"]
+        assert missing_prof["present"] is False and missing_prof["stale"] is False
+
+        # 未经确认拒绝写入 profile
+        denied = checkpoint(project, "profile", payload={"profile": {"stack": "dotnet"}},
+                            expect_ok=False, extra=["--write"])
+        assert denied["error"]["code"] == "USER_CONFIRMATION_REQUIRED"
+
+        # 授权后写入 profile 并核对新鲜/过期状态
+        saved = checkpoint(project, "profile", payload={
+            "user_confirmed": True,
+            "profile": {
+                "stack": "dotnet-webapi",
+                "commands": {"build": "dotnet build", "test": "dotnet test"},
+                "config_sources": ["appsettings.json"],
+                "detection_hints": {"watch_ignored_files": ["private/local.json"]},
+                "auth_hint": "POST /login -> data.token",
+            },
+        }, extra=["--write"])["result"]
+        assert saved["present"] is True and saved["stale"] is False and saved["missing_configs"] == []
+
+        # 初始化两个任务 + 1 个残留锁文件
+        init_task(project, "task-a", ["src/app.py"], route="L1")
+        init_task(project, "task-b", ["src/app.py"], route="L2")
+        write(project / ".lxl-skills/state/stale.lock", "")
+
+        overview = checkpoint(project, "status")["result"]
+        assert overview["kind"] == "overview" and overview["status"] == "active_tasks"
+        assert overview["count"] == 2
+        assert {row["task_id"] for row in overview["tasks"]} == {"task-a", "task-b"}
+        assert [row["index"] for row in overview["tasks"]] == [1, 2]
+        assert overview["locks"] == ["stale.lock"]
+        assert overview["profile"] == {"present": True, "stale": False}
+
+        # 删除引用的配置文件后，profile 自动标为 stale
+        (project / "appsettings.json").unlink()
+        stale_prof = checkpoint(project, "profile")["result"]
+        assert stale_prof["present"] is True and stale_prof["stale"] is True
+        assert stale_prof["missing_configs"] == ["appsettings.json"]
+
+
+def test_yaml_reformatted_v3_state():
+    import yaml
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp).resolve()
+        write(project / "a.txt", "hello")
+        task = "yaml-reformat"
+        state = dict(task_id=task, route="L1",
+                     authorization_scope={"files": ["a.txt"]}, authorization_text="测试 YAML 容错")
+        res = checkpoint(project, "start", payload=dict(state=state, evidence=dict(
+            authorized="已授权", requirement_reviewing="已复核")))["result"]
+        state_file = project / ".lxl-skills/state" / f"{task}.md"
+        text = state_file.read_text(encoding="utf8")
+        _, header, body = text.split("---", 2)
+        data = json.loads(header)
+        yaml_text = "---\n" + yaml.safe_dump(data, allow_unicode=True, sort_keys=False) + "---" + body
+        state_file.write_text(yaml_text, encoding="utf8")
+        checked = checkpoint(project, "check", task)["result"]
+        assert checked["task_id"] == task and checked["generation"] == res["generation"]
+        # 确认 legacy v2 仍被明确拒绝
+        state_file.write_text("---\nstate_version: 2\ntask_id: yaml-reformat\n---\n", encoding="utf8")
+        err = checkpoint(project, "check", task, expect_ok=False)["error"]
+        assert err["code"] == "UNSUPPORTED_VERSION"
+
+
+def service_verify(args_list, payload=None, expect_ok=True):
+    command = [sys.executable, "-B", str(SERVICE_SCRIPT), *args_list]
+    stdin_bytes = json.dumps(payload).encode("utf-8") if payload is not None else b""
+    result = subprocess.run(command, input=stdin_bytes, capture_output=True, check=False)
+    try:
+        response = json.loads(result.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AssertionError(f"service_verify output is not JSON: {result.stdout!r}") from exc
+    if response.get("ok") is expect_ok:
+        return response
+    raise AssertionError(
+        f"unexpected service_verify result ({result.returncode}): {response!r}; "
+        f"stderr={result.stderr.decode('utf-8', errors='replace')}")
+
+
+def test_service_verify_parse_config():
+    with tempfile.TemporaryDirectory() as temp:
+        cfg = Path(temp) / "appsettings.json"
+        raw = (
+            "\ufeff{\n"
+            "  // 整行注释\n"
+            '  "Urls": "http://127.0.0.1:15019",\n'
+            '  "ApiSecret": "super-secret-value",\n'
+            '  "pgsqlConns": [\n'
+            "    {\n"
+            '      "connectionString": "Host=127.0.0.1;Port=5432;Username=demo;Password=my_pass_123;",\n'
+            '      "schemas": [\n'
+            '        "esmart_mold_manage", //默认\n'
+            '        "esmart_netmsv_material", /* 块注释 */\n'
+            "      ],\n"
+            "    },\n"
+            "  ],\n"
+            "}\n"
+        )
+        cfg.write_text(raw, encoding="utf-8")
+        res = service_verify(["parse-config", "--file", str(cfg)])["result"]["config"]
+        assert res["Urls"] == "http://127.0.0.1:15019"
+        assert res["ApiSecret"] == "***"
+        conn = res["pgsqlConns"][0]["connectionString"]
+        assert "my_pass_123" not in conn and "Password=***" in conn
+        assert res["pgsqlConns"][0]["schemas"] == ["esmart_mold_manage", "esmart_netmsv_material"]
+        key_res = service_verify(["parse-config", "--file", str(cfg), "--key", "pgsqlConns.0.schemas"])["result"]
+        assert key_res["value"] == ["esmart_mold_manage", "esmart_netmsv_material"]
+
+
+def test_request_deadline_and_chain():
+    """持续分段返回不能重置总预算；直接引用提速也要拒绝无依赖的变量。"""
+    import time
+    import http_suite as http
+    import service_verify as sv
+
+    class Drip(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                for byte in body:
+                    self.wfile.write(bytes([byte]))
+                    time.sleep(.08)
+            except ConnectionError:
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Drip)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        case = dict(id="ping", acceptance_id="AC1", name="慢速响应", method="GET", path="/drip",
+                    mode="read_only", expected={"status": 200, "json_equals": {"ok": True}})
+        url = f"http://127.0.0.1:{server.server_port}"
+        result = sv._run_case(dict(case, timeout=.2), url)
+        assert not result["passed"] and result["elapsed_ms"] < 750 and "预算" in str(result["errors"]), result
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            write(root / "appsettings.json", "{}")
+            parent = dict(case, extract={"id": "data.id"})
+            child = dict(case, id="child", path="/items/{{ping.id}}", depends_on=["ping"])
+            suite = dict(base_url=url, config_source="appsettings.json", report=".lxl-skills/deliveries/chain.md",
+                         cases=[parent, child])
+            assert http.validate_suite(root, {"suite": suite}) == suite
+            for broken in (dict(child, depends_on=[]), dict(child, path="/items/{{ping.other}}")):
+                try:
+                    http.validate_suite(root, {"suite": dict(suite, cases=[parent, broken])})
+                except http.SuiteError as exc:
+                    assert exc.code == "INVALID_CASE"
+                else:
+                    raise AssertionError("未声明的引用不应通过")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(5)
+    assert not thread.is_alive() and sv.inspect_port(server.server_port)["released"]
+
+
+def test_tree_and_incomplete_scan():
+    from lxl_checkpoint import manifest, common, process_tree
+    from unittest.mock import patch
+    import socket
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        write(root / "draft.txt", "user draft")
+        original = Path.lstat
+        def denied(path):
+            if path.name == "draft.txt":
+                raise PermissionError("draft.txt")
+            return original(path)
+        with patch.object(Path, "lstat", denied):
+            try:
+                manifest.full_manifest(root, ".")
+            except common.StateError as exc:
+                assert exc.code == "SCAN_INCOMPLETE"
+            else:
+                raise AssertionError("读取异常不应形成可信清单")
+        # 子进程不占任何申报端口，使用独立管道的 EOF 验证它确实退出。
+        child = "import time; print('child-ready', flush=True); time.sleep(15)"
+        parent = "import sys,subprocess,time; subprocess.Popen([sys.executable,'-c',sys.argv[1]]);time.sleep(15)"
+        proc = process_tree.start_service([sys.executable, "-c", parent, child], stdout=subprocess.PIPE)
+        try:
+            assert proc.stdout.readline().strip() == b"child-ready"
+        finally:
+            info = process_tree.stop_service(proc, 3)
+        assert info["exited"] and proc.communicate(timeout=2)[0] == b"", info
+
+
+def test_service_crash_and_conflict():
+    import socket
+    import service_verify as sv
+    with tempfile.TemporaryDirectory() as temp:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        script = Path(temp) / "crash.py"
+        write(script, """from http.server import BaseHTTPRequestHandler, HTTPServer
+import os, sys
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('Content-Length', '11')
+        self.end_headers()
+        self.wfile.write(b'{"ok":true}')
+        self.wfile.flush()
+        os._exit(23)
+HTTPServer(('127.0.0.1',int(sys.argv[1])),H).serve_forever()
+""")
+        ping = dict(id="ping", path="/ping", expected={"status": 200, "json_equals": {"ok": True}})
+        spec = dict(cmd=[sys.executable, "-B", str(script), str(port)], cwd=temp, ports=[port],
+                    verify_cmd=[sys.executable, "-c", "import time; time.sleep(.2)"], cases=[ping])
+        for extra in (dict(expected={"json_equals": {"ok": True}}), dict(expected={"status": 200}),
+                      dict(assert_text_contains=["NEVER-HERE"]), dict(assert_json={"ok": 1}), dict(expect_status=404)):
+            err = service_verify(["run", "--input", "-"], dict(spec, cases=[dict(ping, **extra)]), False)
+            assert err["error"]["code"] == "INVALID_CASE" and sv.inspect_port(port)["released"]
+        result = service_verify(["run", "--input", "-"], spec)["result"]
+        assert result["cases"][0]["passed"] and result["process"]["exit_code"] == 23, result
+        assert not result["passed"] and result["ports_released"] and result["failures"]
+
+
+def test_port_unknown_and_suite_timeout():
+    """故障注入仅用于复现系统拒绝探测，服务正常启停另有实测。"""
+    from argparse import Namespace
+    from unittest.mock import patch
+    import service_verify as sv
+    import socket
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    args = Namespace(ports=[port], input="-")
+    spec = {"cmd": [sys.executable, "-c", "raise SystemExit(1)"], "ports": [port]}
+    with patch.object(sv, "_tcp_bind_free", return_value=None), patch.object(sv, "load_json_input", return_value=spec):
+        state = sv.op_check_ports(args)
+        assert not state["all_released"] and state["unknown"] == [port] and not state["occupied"]
+        try:
+            sv.op_run(args)
+        except sv.VerifyError as exc:
+            assert exc.code == "PORT_UNKNOWN"
+        else:
+            raise AssertionError("端口未知仍然启动服务")
+    assert sv.op_check_ports(args)["all_released"]
+    cfg = {"payload": {"suite": {}}}
+    assert sv.suite_timeout(cfg) == 345
+    cfg["payload"]["suite"]["batch_timeout_seconds"] = 2
+    assert sv.suite_timeout(cfg) == 19
+    spec["http_suite"] = dict(cfg, timeout=4)
+    response = service_verify(["run", "--input", "-"], spec, expect_ok=False)
+    assert response["error"]["code"] == "INVALID_INPUT" and "19" in response["error"]["message"]
+
+
+def test_service_verify_run_and_ports():
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    pre = service_verify(["check-ports", "--ports", str(port)])["result"]
+    assert pre["all_released"] is True and pre["occupied"] == []
+
+    server_code = (
+        "import json, sys\n"
+        "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+        "port = int(sys.argv[1])\n"
+        "class H(BaseHTTPRequestHandler):\n"
+        "    def log_message(self, *a): pass\n"
+        "    def do_GET(self):\n"
+        "        body = json.dumps({'ok': True, 'path': self.path}).encode()\n"
+        "        self.send_response(200); self.send_header('Content-Type', 'application/json'); self.end_headers(); self.wfile.write(body)\n"
+        "    def do_POST(self):\n"
+        "        n = int(self.headers.get('Content-Length', '0'))\n"
+        "        req = json.loads(self.rfile.read(n) or b'{}')\n"
+        "        body = json.dumps({'page': {'totalCount': 2}, 'sortType': req.get('SortType')}).encode()\n"
+        "        self.send_response(200); self.send_header('Content-Type', 'application/json'); self.end_headers(); self.wfile.write(body)\n"
+        "HTTPServer(('127.0.0.1', port), H).serve_forever()\n"
+    )
+    with tempfile.TemporaryDirectory() as temp:
+        tmp = Path(temp)
+        srv = tmp / "mini_srv.py"
+        srv.write_text(server_code, encoding="utf-8")
+        marker = tmp / "marker.txt"
+        spec = {
+            "cmd": [sys.executable, "-B", str(srv), str(port)],
+            "cwd": str(tmp),
+            "ports": [port],
+            "ready": {
+                "tcp_port": port,
+                "tcp_timeout": 10,
+                "http_url": f"http://127.0.0.1:{port}/health",
+                "http_timeout": 10,
+                "http_retries": 3,
+            },
+            "setup_cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('created')"],
+            "cases": [
+                {
+                    "id": "get_health",
+                    "method": "GET",
+                    "url": f"http://127.0.0.1:{port}/health",
+                    "expect_status": 200,
+                    "assert_json": {"ok": True},
+                },
+                {
+                    "id": "post_sort",
+                    "method": "POST",
+                    "url": f"http://127.0.0.1:{port}/api/query",
+                    "body": {"SortType": 1},
+                    "expect_status": 200,
+                    "assert_json": {"page.totalCount": 2, "sortType": 1},
+                    "select": ["sortType"],
+                },
+            ],
+            "cleanup_cmd": [sys.executable, "-c", f"import pathlib; pathlib.Path({str(marker)!r}).unlink(missing_ok=True)"],
+        }
+        run_res = service_verify(["run", "--input", "-"], payload=spec)["result"]
+        assert run_res["passed"] is True, run_res
+        assert run_res["process"]["exited"] is True
+        assert run_res["ports_released"] is True
+        assert not marker.exists()
+        assert run_res["cases"][1]["selected"] == {"sortType": 1}
+
+        timeout_spec = dict(spec, verify_timeout=.2,
+                            verify_cmd=[sys.executable, "-c", "import time;time.sleep(3)"])
+        timed = service_verify(["run", "--input", "-"], payload=timeout_spec)["result"]
+        assert not timed["passed"] and "超时" in timed["failures"][0] and timed["cleanup"]["ok"], timed
+        assert timed["process"]["exited"] and timed["ports_released"] and not marker.exists()
+
+        # 断言失败时仍必须执行 cleanup_cmd、停服并释放端口
+        bad_spec = dict(spec)
+        bad_spec["cases"] = [{
+            "id": "must_fail",
+            "method": "GET",
+            "url": f"http://127.0.0.1:{port}/health",
+            "expect_status": 200,
+            "assert_json": {"ok": False},
+        }]
+        fail_res = service_verify(["run", "--input", "-"], payload=bad_spec)["result"]
+        assert fail_res["passed"] is False
+        assert fail_res["process"]["exited"] is True
+        assert fail_res["ports_released"] is True
+        assert not marker.exists()
+
+
+def test_optional_diagnostics_compatibility():
+    """诊断开关只增加耗时字段，不能改变 HTTP 或服务验收结果。"""
+    import socket
+    import http_suite as http
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        def suite_payload(project):
+            write(project / "appsettings.json", "{}")
+            return {
+                "suite": {
+                    "task_id": "diag-http",
+                    "requirement_revision": 1,
+                    "base_url": base_url,
+                    "config_source": "appsettings.json",
+                    "report": ".lxl-skills/deliveries/diag-http.md",
+                    "cases": [{
+                        "id": "probe",
+                        "acceptance_id": "AC-DIAG",
+                        "name": "诊断兼容探测",
+                        "mode": "read_only",
+                        "method": "GET",
+                        "path": "/health",
+                        "expected": {"status": 200, "text_contains": ["ok"]},
+                    }],
+                }
+            }
+
+        with tempfile.TemporaryDirectory() as plain_temp, tempfile.TemporaryDirectory() as diag_temp:
+            plain_project = Path(plain_temp).resolve()
+            diag_project = Path(diag_temp).resolve()
+            plain = http.execute(plain_project, suite_payload(plain_project), details=True)
+            detailed = http.execute(
+                diag_project, suite_payload(diag_project), details=True, diagnostics=True)
+            assert plain["result"] == "passed" and plain["passed"] == 1
+            assert "diagnostics" not in plain
+            assert (plain["passed"], plain["failed"], plain["result"]) == (
+                detailed["passed"], detailed["failed"], detailed["result"])
+            assert [(row["id"], row["result"]) for row in plain["cases"]] == [
+                (row["id"], row["result"]) for row in detailed["cases"]
+            ]
+            timing = detailed["diagnostics"]["timing_ms"]
+            assert {"preparation", "validation", "case_execution",
+                    "report_generation", "report_write", "response_and_export", "total"} <= timing.keys()
+            assert all(value >= 0 for value in timing.values())
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp).resolve()
+            server_script = project / "diag_server.py"
+            server_script.write_text(
+                """from http.server import BaseHTTPRequestHandler, HTTPServer
+import sys
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        body = b'{"ok":1,"items":[]}'
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+""",
+                encoding="utf-8",
+            )
+            spec = {
+                "cmd": [sys.executable, "-B", str(server_script), str(port)],
+                "cwd": str(project),
+                "ports": [port],
+                "ready": {
+                    "tcp_port": port,
+                    "http_url": f"http://127.0.0.1:{port}/health",
+                    "http_timeout": 5,
+                    "http_retries": 1,
+                },
+                "cases": [{
+                    "id": "health",
+                    "method": "GET",
+                    "url": f"http://127.0.0.1:{port}/health",
+                    "expect_status": 200,
+                    "assert_contains": ["ok"],
+                    "expected": {"json_equals": {"ok": 1}, "lists": {"items": {"count": 0}}},
+                }],
+            }
+            marker = project / "running.txt"
+            spec["setup_cmd"] = [sys.executable, "-c", "from pathlib import Path; Path('running.txt').touch()"]
+            spec["cleanup_cmd"] = [sys.executable, "-c", "from pathlib import Path; Path('running.txt').unlink()"]
+            payload = suite_payload(project)
+            payload["suite"]["base_url"] = f"http://127.0.0.1:{port}"
+            spec["http_suite"] = {"root": str(project), "payload": payload, "details": True}
+            # 内层通过而最终核查失败，不得跳过外层事实直接签发报告。
+            failed_outer = service_verify(["run", "--input", "-"], dict(spec,
+                verify_cmd=[sys.executable, "-c", "raise SystemExit(9)"]))["result"]
+            inner = failed_outer["http_suite"]["result"]
+            assert not failed_outer["passed"] and failed_outer["verify_cmd"]["exit_code"] == 9
+            assert inner["result"] == "passed" and failed_outer["ports_released"] and not marker.exists()
+            error = checkpoint(project, "finish-test", "diag-http", dict(cleanup="passed", processes="exited",
+                ports=[port], report_sha256=inner["report_sha256"]), expect_ok=False)["error"]
+            assert error["code"] == "VERIFICATION_FAILED", error
+            before = (project / inner["report"]).read_bytes()
+            try:
+                http.execute(project, payload)
+            except http.SuiteError as exc:
+                assert exc.code == "SERVICE_REQUIRED", exc
+            else:
+                raise AssertionError("单跑内层批测不应覆盖外层失败")
+            assert (project / inner["report"]).read_bytes() == before
+            for success in (True, False):
+                if not success:
+                    payload["suite"].update(task_id="diag-invalid", report=".lxl-skills/deliveries/diag-invalid.md")
+                    spec["cases"][0]["expected"] = {"json_equals": {"ok": True},
+                                                    "lists": {"items": {"all": {"code": "MAT-001"}}}}
+                    spec["cases"][0]["assert_contains"] = ["missing-text"]
+                    payload["suite"]["cases"][0]["expected"] = dict(
+                        spec["cases"][0]["expected"], status=200, text_contains=["missing-text"])
+                for diag in (False, True):
+                    cmd = [sys.executable, "-B", str(SERVICE_SCRIPT), "run", "--input", "-", "--strict-exit"]
+                    if diag:
+                        cmd.append("--diagnostics")
+                    proc = subprocess.run(cmd, input=json.dumps(spec).encode(), capture_output=True, timeout=60)
+                    assert proc.returncode == (0 if success else 1), proc.stdout
+                    result = json.loads(proc.stdout)["result"]
+                    assert result["passed"] is success and result["cases"][0]["passed"] is success, result
+                    assert result["process"]["exited"] and result["ports_released"]
+                    assert result["cleanup"]["ok"] and not marker.exists()
+                    nested = result["http_suite"]["result"]
+                    verdict = "passed" if success else "failed"
+                    assert nested["result"] == nested["cases"][0]["result"] == verdict
+                    report = (project / nested["report"]).read_text(encoding="utf-8")
+                    assert f"result: {verdict}" in report
+                    if not success:
+                        errors = " ".join(result["cases"][0]["errors"])
+                        assert all(k in errors for k in ("字段 ok", "非空", "missing-text")), errors
+                        assert all(k in report for k in ("JSON ok", "非空", "missing-text")), report
+                    assert ("diagnostics" in nested) == ("diagnostics" in result) == diag
+                    if diag:
+                        detailed = result
+            timing = detailed["diagnostics"]["timing_ms"]
+            assert {"preflight", "process_start", "tcp_probe", "http_probe",
+                    "setup", "cases", "http_suite", "verify_command",
+                    "verification", "cleanup", "process_stop", "port_release", "total"} <= timing.keys()
+            assert all(value >= 0 for value in timing.values())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+
+
+def test_profile_ports_and_start_defaults():
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp).resolve()
+        write(project / "a.txt", "v1")
+        write(project / "appsettings.json", "{}")
+        # 扩展的 ports 与 ready_url 可正常保存读取
+        prof = checkpoint(project, "profile", payload={
+            "user_confirmed": True,
+            "profile": {
+                "stack": "dotnet",
+                "config_sources": ["appsettings.json"],
+                "ports": [15019, 17019],
+                "ready_url": "http://127.0.0.1:15019/api/health",
+            },
+        }, extra=["--write"])["result"]
+        assert prof["present"] is True and prof["stale"] is False
+        assert prof["profile"]["ports"] == [15019, 17019]
+        assert prof["profile"]["ready_url"] == "http://127.0.0.1:15019/api/health"
+        write(project / "appsettings.json", json.dumps({"Urls": "http://127.0.0.1:17019"}))
+        invalidated = checkpoint(project, "profile")["result"]
+        assert invalidated["stale"] and invalidated["changed_configs"] == ["appsettings.json"]
+        # 非法端口被拒绝
+        bad_prof = checkpoint(project, "profile", payload={
+            "user_confirmed": True,
+            "profile": {"ports": [0]},
+        }, extra=["--write"], expect_ok=False)["error"]
+        assert bad_prof["code"] == "INVALID_PROFILE"
+        # start 省略 planned_files 时自动从 authorization_scope.files 补齐具体路径（忽略通配符）
+        start_res = checkpoint(project, "start", payload={
+            "state": {
+                "task_id": "l1-default-planned",
+                "route": "L1",
+                "authorization_scope": {"files": ["a.txt", "src/*.cs"]},
+                "authorization_text": "L1 自动补齐 planned_files 测试",
+            },
+            "evidence": {"authorized": "已授权", "requirement_reviewing": "已复核"},
+        })["result"]
+        state_file = project / ".lxl-skills/state/l1-default-planned.md"
+        _, header, _ = state_file.read_text(encoding="utf-8").split("---", 2)
+        saved = json.loads(header)
+        assert saved["planned_files"] == ["a.txt"]
+        assert start_res["generation"] == 2
+
+
+def test_service_verify_assertions_template_and_bridge():
+    import socket
+    tpl1 = service_verify(["template", "--mode", "l1"])["result"]
+    tpl2 = service_verify(["template", "--mode", "l2"])["result"]
+    assert tpl1["mode"] == "l1" and "cases" in tpl1["template"]
+    assert tpl2["mode"] == "l2" and "http_suite" in tpl2["template"]
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    server_code = (
+        "import json, sys\n"
+        "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+        "port = int(sys.argv[1])\n"
+        "class H(BaseHTTPRequestHandler):\n"
+        "    def log_message(self, *a): pass\n"
+        "    def do_GET(self):\n"
+        "        body = json.dumps({'ok': True, 'data': [{'code': 'B', 'sort': 1}, {'code': 'A', 'sort': 2}]}).encode()\n"
+        "        self.send_response(200); self.send_header('Content-Type', 'application/json'); self.end_headers(); self.wfile.write(body)\n"
+        "HTTPServer(('127.0.0.1', port), H).serve_forever()\n"
+    )
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp).resolve()
+        write(project / "a.txt", "v1")
+        write(project / "appsettings.json", "{}")
+        srv = project / "mini_bridge.py"
+        srv.write_text(server_code, encoding="utf-8")
+
+        # 1) 启动 L2 normal 任务（同时测试 #4 省略 evidence 与 planned_files 自动补齐）
+        start_res = checkpoint(project, "start", payload={
+            "state": {
+                "task_id": "bridge-l2",
+                "route": "L2",
+                "review_risk": "normal",
+                "authorization_scope": {"files": ["a.txt"]},
+                "authorization_text": "验证 service_verify 与 http_suite 桥接及 finish 透传",
+            }
+        })["result"]
+        assert start_res["generation"] == 2
+        write(project / "a.txt", "v2")
+        rev_res = checkpoint(project, "review", "bridge-l2", payload={
+            "expected_generation": start_res["generation"],
+            "test_code_changed": False,
+            "evidence": {
+                "implementing": "已修改 a.txt",
+                "reviewing": {"result": "passed", "quality": "passed", "review_mode": "self",
+                              "basis": ["a.txt"], "summary": "自检通过"},
+            },
+        })["result"]
+
+        # 2) 用 service_verify.py run 同时测高频断言 + http_suite 桥接
+        run_res = service_verify(["run", "--input", "-"], payload={
+            "cmd": [sys.executable, "-B", str(srv), str(port)],
+            "cwd": str(project),
+            "ports": [port],
+            "ready": {"tcp_port": port, "http_url": f"http://127.0.0.1:{port}/api/list", "http_timeout": 10},
+            "cases": [{
+                "id": "order_check",
+                "method": "GET",
+                "url": f"http://127.0.0.1:{port}/api/list",
+                "expect_status": 200,
+                "assert_len": {"data": 2},
+                "assert_order": {"list": "data", "field": "code", "expected": ["B", "A"]},
+                "assert_not_null": ["ok", "data.0.code"],
+            }],
+            "http_suite": {
+                "root": str(project),
+                "payload": {
+                    "suite": {
+                        "task_id": "bridge-l2",
+                        "requirement_revision": 1,
+                        "base_url": f"http://127.0.0.1:{port}",
+                        "config_source": "appsettings.json",
+                        "report": ".lxl-skills/deliveries/bridge-l2.md",
+                        "cases": [{
+                            "id": "s1",
+                            "acceptance_id": "AC-01",
+                            "name": "列表校验",
+                            "mode": "read_only",
+                            "method": "GET",
+                            "path": "/api/list",
+                            "expected": {"status": 200, "json_equals": {"ok": True}},
+                        }],
+                    }
+                },
+            },
+        })["result"]
+        assert run_res["passed"] is True, run_res
+        assert run_res["http_suite"]["ok"] is True
+        assert run_res["http_suite"]["result"]["report_sha256"]
+
+        # 矛盾证据必须在签发及删除状态前停止，重试仍使用原 generation。
+        conflict = checkpoint(project, "finish", "bridge-l2", payload={
+            "expected_generation": rev_res["generation"], "cleanup": "passed", "ports": [port],
+            "processes": "exited", "report_sha256": run_res["http_suite"]["result"]["report_sha256"],
+            "evidence": {"verifying": {"result": "passed", "review_mode": "automated", "summary": "手工通过"}},
+            "service_verify": dict(run_res, passed=False, failures=["业务断言失败"]),
+        }, expect_ok=False)
+        assert conflict["error"]["code"] == "VERIFICATION_FAILED"
+        assert (project / ".lxl-skills/state/bridge-l2.md").exists()
+        # 3) finish 直接透传 service_verify（免手抄 cleanup/processes/ports/report_sha256）
+        fin_res = checkpoint(project, "finish", "bridge-l2", payload={
+            "expected_generation": rev_res["generation"],
+            "evidence": {"verifying": {"result": "passed", "review_mode": "automated", "summary": "桥接验收通过"}},
+            "service_verify": run_res,
+        })["result"]
+        assert fin_res["status"] == "completed"
+        assert Path(fin_res["report"]).resolve() == (project / ".lxl-skills/deliveries/bridge-l2.md").resolve()
+
+        # 4) 验证 assert_order 失败分支被准确捕获
+        bad_run = service_verify(["run", "--input", "-"], payload={
+            "cmd": [sys.executable, "-B", str(srv), str(port)],
+            "cwd": str(project),
+            "ports": [port],
+            "cases": [{
+                "id": "order_mismatch",
+                "method": "GET",
+                "url": f"http://127.0.0.1:{port}/api/list",
+                "expect_status": 200,
+                "assert_order": {"list": "data", "field": "code", "expected": ["A", "B"]},
+            }],
+        })["result"]
+        assert bad_run["passed"] is False and bad_run["ports_released"] is True
+
+
+def test_service_verify_init_profile():
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp).resolve()
+        write(project / "Demo.sln", "Microsoft Visual Studio Solution File")
+        write(project / "Demo.Host/Demo.Host.csproj",
+              '<Project Sdk="Microsoft.NET.Sdk.Web"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>')
+        write(project / "Demo.Host/appsettings.json",
+              '\ufeff{\n  "Urls": "http://*:15019;https://*:17019",\n'
+              '  "pgsqlConns": [{"connectionString": "Host=10.0.0.1;Password=topsecret;", "schemas": ["mold_schema", //默认\n  ]}]\n}\n')
+        write(project / "Demo.Host/Properties/launchSettings.json",
+              '{"iisSettings":{"iisExpress":{"applicationUrl":"http://localhost:28846"}}}')
+        init_res = service_verify(["init-profile", "--root", str(project)])["result"]
+        prof = init_res["profile"]
+        assert prof["stack"] == "dotnet"
+        assert "dotnet build Demo.sln" in prof["commands"]["build"]
+        assert prof["commands"]["start"] == "dotnet Demo.Host/bin/Debug/net8.0/Demo.Host.dll"
+        assert prof["ports"] == [15019, 17019]
+        assert prof["config_sources"] == ["Demo.Host/appsettings.json"]
+        assert "topsecret" not in json.dumps(prof, ensure_ascii=False)
+        # 生成的草案可直接被 checkpoint.py profile --write 校验并落盘
+        saved = checkpoint(project, "profile", payload={"user_confirmed": True, "profile": prof}, extra=["--write"])["result"]
+        assert saved["present"] is True and saved["stale"] is False
+
+
+def test_service_verify_encoding_and_python_env():
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    server_code = (
+        "import json, sys\n"
+        "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+        "port = int(sys.argv[1])\n"
+        "class H(BaseHTTPRequestHandler):\n"
+        "    def log_message(self, *a): pass\n"
+        "    def do_GET(self):\n"
+        "        body = json.dumps({'ok': True}).encode()\n"
+        "        self.send_response(200); self.send_header('Content-Type', 'application/json'); self.end_headers(); self.wfile.write(body)\n"
+        "HTTPServer(('127.0.0.1', port), H).serve_forever()\n"
+    )
+    with tempfile.TemporaryDirectory() as temp:
+        tmp = Path(temp)
+        srv = tmp / "mini_enc.py"
+        srv.write_text(server_code, encoding="utf-8")
+        spec = {
+            "cmd": [sys.executable, "-B", str(srv), str(port)],
+            "cwd": str(tmp),
+            "ports": [port],
+            "setup_cmd": [
+                "python", "-c",
+                "import sys; sys.stdout.buffer.write(b'\\xb3\\xc9\\xb9\\xa6\\xff|' + sys.executable.encode('utf-8'))",
+            ],
+            "cases": [{"id": "ok", "method": "GET", "url": f"http://127.0.0.1:{port}/", "expect_status": 200, "assert_json": {"ok": True}}],
+        }
+        # 在模拟 Windows 默认 GBK 控制台编码下运行，确认不再因 \\ufffd 报 UnicodeEncodeError。
+        gbk_env = {**os.environ, "PYTHONIOENCODING": "gbk"}
+        gbk_env.pop("PYTHONUTF8", None)
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SERVICE_SCRIPT), "run", "--input", "-"],
+            input=json.dumps(spec).encode("utf-8"),
+            env=gbk_env,
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert b"UnicodeDecodeError" not in proc.stderr and b"UnicodeEncodeError" not in proc.stdout
+        out = json.loads(proc.stdout.decode("utf-8"))["result"]
+        assert out["passed"] is True
+        assert Path(out["setup"]["stdout"].split("|", 1)[1]).resolve() == Path(sys.executable).resolve()
+
+        # 在 PYTHONUTF8=1 下确认 taskkill 中文 GBK 输出不再触发 _readerthread UnicodeDecodeError。
+        utf8_env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+        proc2 = subprocess.run(
+            [sys.executable, "-B", str(SERVICE_SCRIPT), "run", "--input", "-"],
+            input=json.dumps(spec).encode("utf-8"),
+            env=utf8_env,
+            capture_output=True,
+            check=False,
+        )
+        assert proc2.returncode == 0, proc2.stdout + proc2.stderr
+        assert b"UnicodeDecodeError" not in proc2.stderr
+        assert json.loads(proc2.stdout.decode("utf-8"))["result"]["passed"] is True
+
+
+def test_service_verify_redact_strict_exit_and_unified_schema():
+    """验证命令输出/响应预览脱敏、普通 key 不误伤、--strict-exit 与统一用例 Schema 别名。"""
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp).resolve()
+        srv = project / "srv.py"
+        srv.write_text(
+            "import json, sys\n"
+            "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            "port = int(sys.argv[1])\n"
+            "class H(BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def do_GET(self):\n"
+            "        if self.path == '/health':\n"
+            "            body = json.dumps({'ok': True, 'sortKey': 'asc', 'primaryKey': 7, 'jwtKey': 'jwt_secret_abc'})\n"
+            "            self.send_response(200)\n"
+            "            self.send_header('Content-Type', 'application/json')\n"
+            "            self.end_headers()\n"
+            "            self.wfile.write(body.encode('utf-8'))\n"
+            "        elif self.path == '/list':\n"
+            "            body = json.dumps({'ok': True, 'items': [{'id': '1', 'status': 'ok'}, {'id': '2', 'status': 'ok'}]})\n"
+            "            self.send_response(200)\n"
+            "            self.send_header('Content-Type', 'application/json')\n"
+            "            self.end_headers()\n"
+            "            self.wfile.write(body.encode('utf-8'))\n"
+            "        else:\n"
+            "            print('DB_ERR Password=db_leak_999; Bearer tok_log_888888', file=sys.stderr, flush=True)\n"
+            "            self.send_response(500)\n"
+            "            self.end_headers()\n"
+            "            self.wfile.write(b'{\"token\":\"resp_tok_777\"}')\n"
+            "HTTPServer(('127.0.0.1', port), H).serve_forever()\n",
+            encoding="utf-8",
+        )
+        # 1) 统一 schema 别名 + 正常 key 不被脱敏 + jwtKey 被脱敏 + setup_cmd 脱敏
+        ok_spec = {
+            "cmd": [sys.executable, "-B", str(srv), str(port)],
+            "cwd": str(project),
+            "ports": [port],
+            "redact": ["manual_secret_xyz"],
+            "ready": {"tcp_port": port, "http_url": f"http://127.0.0.1:{port}/health", "http_timeout": 10},
+            "setup_cmd": [sys.executable, "-c", "print('Host=127.0.0.1;Password=aux_pwd_123;val=manual_secret_xyz')"],
+            "cases": [
+                {
+                    "id": "unified_health",
+                    "method": "GET",
+                    "path": "/health",
+                    "include_body": True,
+                    "expected": {"status": 200, "json_equals": {"ok": True, "jwtKey": "jwt_secret_abc"}},
+                    "select": ["sortKey", "primaryKey", "jwtKey"],
+                },
+                {
+                    "id": "unified_list",
+                    "method": "GET",
+                    "path": "/list",
+                    "expected": {
+                        "status": 200,
+                        "lists": {"items": {"count": 2, "all": {"status": "ok"}, "unique": "id"}},
+                    },
+                },
+            ],
+        }
+        ok_res = service_verify(["run", "--input", "-", "--strict-exit"], payload=ok_spec)["result"]
+        assert ok_res["passed"] is True, ok_res
+        assert "aux_pwd_123" not in ok_res["setup"]["stdout"]
+        assert "manual_secret_xyz" not in ok_res["setup"]["stdout"]
+        h_case = ok_res["cases"][0]
+        assert h_case["selected"]["sortKey"] == "asc"
+        assert h_case["selected"]["primaryKey"] == 7
+        assert h_case["selected"]["jwtKey"] == "***"
+        assert "jwt_secret_abc" not in h_case["body_preview"]
+
+        # 2) --strict-exit 在失败时返回 exit_code=1，同时保留 ok:true 与脱敏日志
+        fail_spec = {
+            "cmd": [sys.executable, "-B", str(srv), str(port)],
+            "cwd": str(project),
+            "ports": [port],
+            "ready": {"tcp_port": port, "http_url": f"http://127.0.0.1:{port}/health", "http_timeout": 10},
+            "cases": [{"id": "fail_500", "method": "GET", "path": "/fail", "expected": {"status": 200, "text_contains": ["ok"]}}],
+        }
+        proc = subprocess.run(
+            [sys.executable, "-B", str(SERVICE_SCRIPT), "run", "--input", "-", "--strict-exit"],
+            input=json.dumps(fail_spec).encode("utf-8"),
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 1, proc.returncode
+        parsed = json.loads(proc.stdout.decode("utf-8"))
+        assert parsed["ok"] is True and parsed["result"]["passed"] is False
+        assert parsed["result"]["ports_released"] is True
+        assert "resp_tok_777" not in parsed["result"]["cases"][0]["body_preview"]
+        assert "db_leak_999" not in parsed["result"].get("service_err_tail", "")
+        assert "tok_log_888888" not in parsed["result"].get("service_err_tail", "")
+
+
+def test_http_suite_config_noproxy_extracted_cleanup_and_incremental_cleanup():
+    """验证多技术栈 config_source、loopback 默认 noproxy、run_if_extracted 与增量清理记录保留。"""
+    import http_suite as http
+    assert http.is_allowed_config_source("application.yml")
+    assert http.is_allowed_config_source("backend/config.yaml")
+    assert http.is_allowed_config_source(".env.local")
+    assert http.is_allowed_config_source("settings.py")
+    assert not http.is_allowed_config_source("src/app.py")
+
+    cmd_auto = http.curl_command(
+        "curl", {"base_url": "http://127.0.0.1:8080"},
+        {"id": "c1", "method": "GET", "path": "/ok"}, None,
+    )
+    assert "--noproxy" in cmd_auto
+    cmd_opt_out = http.curl_command(
+        "curl", {"base_url": "http://127.0.0.1:8080", "noproxy": False},
+        {"id": "c1", "method": "GET", "path": "/ok"}, None,
+    )
+    assert "--noproxy" not in cmd_opt_out
+
+    deleted = []
+    remaining = set()
+    entered, release = threading.Event(), threading.Event()
+    allow_delete = True
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send(self, code, payload):
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            # 模拟创建已落库并返回 ID，但次要业务字段与预期不符
+            remaining.add("ext-77")
+            self._send(201, {"ok": True, "status": "wrong", "data": {"id": "ext-77"}})
+
+        def do_GET(self):
+            if self.path == "/slow":
+                entered.set()
+                release.wait(10)
+            if self.path == "/huge":
+                raw = b'{"ok":' + b'1' * 5000 + b'}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self._send(200, {"ok": True, "code": 0, "remaining": len(remaining)})
+
+        def do_DELETE(self):
+            item_id = self.path.split("/")[-1]
+            if not allow_delete:
+                return self._send(500, {"ok": False})
+            remaining.discard(item_id)
+            deleted.append(item_id)
+            self._send(200, {"ok": True, "deleted": item_id})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp).resolve()
+            write(project / "application.yml", "server:\n  port: 8080\n")
+            suite = {
+                "suite": {
+                    "task_id": "inc-clean",
+                    "requirement_revision": 1,
+                    "base_url": base_url,
+                    "config_source": "application.yml",
+                    "report": ".lxl-skills/deliveries/inc-clean.md",
+                    "cases": [
+                        {
+                            "id": "create_partial", "acceptance_id": "AC-1", "name": "部分断言失败创建",
+                            "method": "POST", "path": "/items", "mode": "write_isolated",
+                            "extract": {"id": "data.id"},
+                            "expected": {"status": 201, "json_equals": {"status": "expected"}},
+                        },
+                        {
+                            "id": "ping", "acceptance_id": "AC-2", "name": "探活",
+                            "method": "GET", "path": "/ping", "mode": "read_only",
+                            "expected": {"status": 200, "json_equals": {"ok": True}},
+                        },
+                    ],
+                    "cleanup": [
+                        {
+                            "id": "clean_ext", "acceptance_id": "CL-1", "name": "按提取ID清理",
+                            "method": "DELETE", "path": "/items/{{create_partial.id}}", "mode": "write_isolated",
+                            "run_if_extracted": ["create_partial.id"],
+                            "expected": {"status": 200, "json_equals": {"ok": True}},
+                        }
+                    ],
+                }
+            }
+            r1 = http.execute(project, suite, details=True)
+            assert r1["result"] == "failed"
+            assert r1["cleanup"] == {"passed": 1, "failed": 0, "skipped": 0}
+            assert deleted == ["ext-77"]
+
+            # 增量只重验 ping（无本轮 cleanup），历史 ## 清理结果 必须完整保留
+            inc_suite = {
+                "suite": {
+                    "task_id": "inc-clean",
+                    "requirement_revision": 1,
+                    "base_url": base_url,
+                    "config_source": "application.yml",
+                    "report": ".lxl-skills/deliveries/inc-clean.md",
+                    "incremental": True,
+                    "report_sha256": r1["report_sha256"],
+                    "cases": [suite["suite"]["cases"][1]],
+                }
+            }
+            http.execute(project, inc_suite, details=True)
+            text = (project / ".lxl-skills/deliveries/inc-clean.md").read_text(encoding="utf-8")
+            assert "## 清理结果" in text and "clean_ext" in text and "ext-77" in text
+
+            # 上一轮真实写入成功而删除失败；重验探活和全量重跑都不能替它销账。
+            from concurrent.futures import ThreadPoolExecutor
+            base = suite["suite"]
+            ping = base["cases"][1]
+            with ThreadPoolExecutor(1) as pool:
+                slow = dict(base, task_id="slow", report=".lxl-skills/deliveries/slow.md",
+                            cases=[dict(ping, path="/slow")], cleanup=[])
+                future = pool.submit(http.execute, project, {"suite": slow})
+                try:
+                    assert entered.wait(5)
+                    try:
+                        http.execute(project, {"suite": slow})
+                    except http.SuiteError as exc:
+                        assert exc.code in ("LOCK_EXISTS", "LOCK_CREATE_FAILED")
+                    else:
+                        raise AssertionError("并发写入未阻断")
+                    assert not remaining
+                finally:
+                    release.set()
+                assert future.result()["result"] == "passed"
+            # 强制响应解析失败，已创建的数据仍须清掉，不能沿用旧成功报告。
+            create = dict(base["cases"][0], expected={"status": 201, "json_equals": {"ok": True}})
+            huge = dict(ping, path="/huge", mode="dependent", depends_on=[create["id"]])
+            failed = http.execute(project, {"suite": dict(base, task_id="huge", report=".lxl-skills/deliveries/huge.md", cases=[create, huge])})
+            assert failed["result"] == "failed" and not remaining and deleted == ["ext-77", "ext-77"]
+            assert failed["cleanup"]["passed"] == 1 and failed["failed"] == 1
+            allow_delete = False
+            suite["suite"]["cases"][0]["expected"]["json_equals"] = {"ok": True}
+            base.update(task_id="retry-clean", report=".lxl-skills/deliveries/retry-clean.md")
+            base["cleanup"][0]["cleanup_contract"] = {"verify_path": "/items?name={id}", "count_path": "remaining"}
+            inc_suite["suite"].update(task_id=base["task_id"], report=base["report"])
+            first = http.execute(project, suite)
+            assert first["result"] == "failed" and first["passed"] == 2 and remaining == {"ext-77"}
+            pending, = first["cleanup_pending"]
+            inc = inc_suite["suite"]
+            inc["report_sha256"] = first["report_sha256"]
+            for incremental in (True, False):
+                inc["incremental"] = incremental
+                if not incremental:
+                    try:
+                        http.execute(project, inc_suite)
+                    except http.SuiteError as exc:
+                        assert exc.code == "COVERAGE_MISSING"
+                    else:
+                        raise AssertionError("全量验收遗漏创建用例")
+                    inc["incremental"] = True
+                rerun = http.execute(project, inc_suite)
+                assert rerun["result"] == "failed" and rerun["cleanup_pending"] == [pending]
+                inc["report_sha256"] = rerun["report_sha256"]
+            finish = dict(cleanup="passed", processes="none", ports=[], report_sha256=rerun["report_sha256"])
+            assert checkpoint(project, "finish-test", "retry-clean", finish, expect_ok=False)["error"]["code"] == "INVALID_REPORT"
+            verify = dict(inc["cases"][0], id="verify_ext", path="/items?name=ext-77", resolves_cleanup=pending,
+                          residual_check={"owner": "ext-77", "count_path": "remaining"},
+                          expected={"status": 200, "json_equals": {"remaining": 0}})
+            for invalid in (dict(verify, residual_check={"owner": "ext-77", "count_path": "pageIndex"},
+                                 expected={"status": 200, "json_equals": {"pageIndex": 0}}),
+                            dict(verify, expected={"status": 200, "json_equals": {"code": 0}},
+                                 residual_check={"owner": "ext-77", "count_path": "code"}),
+                            dict(verify, path="/items?name=ext-78",
+                                 residual_check={"owner": "ext-78", "count_path": "remaining"})):
+                try:
+                    http.execute(project, {"suite": dict(inc, cleanup=[invalid])})
+                except http.SuiteError as exc:
+                    assert exc.code == "INVALID_CASE" and remaining == {"ext-77"}
+                else:
+                    raise AssertionError("错误归属或业务码被当成零残留")
+            inc["cleanup"] = [verify]
+            dirty = http.execute(project, inc_suite)
+            assert dirty["cleanup"]["failed"] == 1 and dirty["cleanup_pending"] == [pending]
+            allow_delete = True
+            cleanup = dict(suite["suite"]["cleanup"][0], path="/items/ext-77", run_if_extracted=[])
+            inc.update(cleanup=[cleanup], report_sha256=dirty["report_sha256"])
+            removed = http.execute(project, inc_suite)
+            assert not remaining and removed["cleanup"]["passed"] == 1 and removed["result"] == "failed"
+            inc.update(cleanup=[verify], report_sha256=removed["report_sha256"])
+            clean = http.execute(project, inc_suite, export_suite=".lxl-skills/suites/verified.json")
+            exported = json.loads((project / clean["exported_suite"]).read_text(encoding="utf-8"))
+            assert "resolves_cleanup" not in exported["cleanup"][0]
+            assert exported["cleanup"][0]["expected"]["json_equals"] == {"remaining": 0}
+            assert clean["result"] == "passed" and not clean.get("cleanup_pending")
+            finish["report_sha256"] = clean["report_sha256"]
+            assert checkpoint(project, "finish-test", "retry-clean", finish)["result"]["status"] == "completed"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_evolve_draft_notice_and_merge():
+    """验证静默存草案、敏感拦截、阈值顺带提醒、自动合并绿灯、冲突检测与禁改技能自身。"""
+    from datetime import datetime, timedelta, timezone
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp).resolve()
+        write(project / "src/a.cs", "ok\n")
+
+        # 1) 拒绝明文敏感信息落盘
+        bad_sec = checkpoint(
+            project, "evolve",
+            payload={"action": "record", "kind": "knowledge", "id": "sec-bad",
+                     "title": "含密钥", "body": "Password=super_secret_pwd"},
+            expect_ok=False,
+        )
+        assert bad_sec["error"]["code"] == "SECRET_DETECTED"
+
+        # 2) 记录 1 条纯新增 suite 草案 + 1 条 knowledge 草案（未达阈值 3）
+        r_s1 = checkpoint(
+            project, "evolve",
+            payload={
+                "action": "record", "kind": "suite", "id": "ord-add", "module": "orders",
+                "title": "orders 新增查询用例", "task_id": "t1", "config_source": "appsettings.json",
+                "cases": [{"id": "c_new", "acceptance_id": "AC-1", "name": "查询",
+                           "mode": "read_only", "method": "GET", "path": "/orders",
+                           "expected": {"status": 200, "json_equals": {"ok": True}}}],
+            },
+        )["result"]
+        assert r_s1["kind"] == "suite"
+        checkpoint(
+            project, "evolve",
+            payload={"action": "record", "kind": "knowledge", "id": "k1",
+                     "title": "枚举落库口径", "scope": "orders", "task_id": "t2",
+                     "evidence": "fix-1", "body": "SqlSugar 枚举写入须核对底层数值。"},
+        )
+        ov2 = checkpoint(project, "status")["result"]
+        assert ov2["pending_evolution"]["count"] == 2
+        assert ov2["pending_evolution"]["threshold_reached"] is False
+
+        # 3) 第 3 条（improvement）触发阈值提醒，并验证 finish 也带 evolution_notice
+        checkpoint(
+            project, "evolve",
+            payload={"action": "record", "kind": "improvement", "id": "imp1",
+                     "title": "建议调整技能默认超时", "task_id": "t3", "body": "改为 20s"},
+        )
+        ov3 = checkpoint(project, "status")["result"]
+        assert ov3["pending_evolution"]["count"] == 3
+        assert ov3["pending_evolution"]["threshold_reached"] is True
+        assert "hint" in ov3["pending_evolution"]
+
+        started = checkpoint(
+            project, "start",
+            payload={"state": {"task_id": "ev-fin", "route": "L1",
+                               "authorization_scope": {"files": ["src/a.cs"]},
+                               "authorization_text": "test"}},
+        )["result"]
+        write(project / "src/a.cs", "ok2\n")
+        finished = checkpoint(
+            project, "finish", "ev-fin",
+            payload={"expected_generation": started["generation"], "test_code_changed": False,
+                     "evidence": {"implementing": "ok",
+                                  "reviewing": {"result": "passed", "quality": "passed", "basis": ["src/a.cs"], "summary": "ok"},
+                                  "verifying": "ok"},
+                     "cleanup": "passed", "processes": "none", "ports": []},
+        )["result"]
+        assert finished["evolution_notice"]["threshold_reached"] is True
+
+        # 4) 增加 1 条 >30 天过期草案，auto-merge-low 只合并纯新增 suite 并归档过期项
+        old_ts = (datetime.now(timezone.utc) - timedelta(days=35)).isoformat(timespec="seconds")
+        checkpoint(
+            project, "evolve",
+            payload={"action": "record", "kind": "knowledge", "id": "k-old",
+                     "title": "过期经验", "created_at": old_ts, "body": "old"},
+        )
+        auto = checkpoint(project, "evolve", payload={"action": "auto-merge-low"})["result"]
+        actions = {row["id"]: row["action"] for row in auto["processed"]}
+        assert actions == {"ord-add": "merged_suite", "k-old": "archived_expired"}, actions
+        merged_suite = json.loads((project / ".lxl-skills/suites/orders.json").read_text(encoding="utf-8"))
+        assert [c["id"] for c in merged_suite["cases"]] == ["c_new"]
+
+        # 5) 拒绝自动合并 skill_high (improvement)，且 review_medium 未确认也被拒
+        denied_self = checkpoint(
+            project, "evolve",
+            payload={"action": "apply", "merge_ids": ["imp1"], "user_confirmed": True},
+            expect_ok=False,
+        )
+        assert denied_self["error"]["code"] == "SKILL_SELF_EDIT_FORBIDDEN"
+        denied_unconf = checkpoint(
+            project, "evolve",
+            payload={"action": "apply", "merge_ids": ["k1"]},
+            expect_ok=False,
+        )
+        assert denied_unconf["error"]["code"] == "USER_CONFIRMATION_REQUIRED"
+
+        # 6) 经确认后合入 knowledge 并丢弃/归档 imp1；同时验证套件 ID 冲突检测
+        applied = checkpoint(
+            project, "evolve",
+            payload={"action": "apply", "merge_ids": ["k1"], "discard_ids": ["imp1"], "user_confirmed": True},
+        )["result"]
+        assert {r["id"]: r["action"] for r in applied["processed"]} == {"k1": "merged_knowledge", "imp1": "archived"}
+        assert "枚举落库口径" in (project / ".lxl-skills/knowledge.md").read_text(encoding="utf-8")
+
+        checkpoint(
+            project, "evolve",
+            payload={"action": "record", "kind": "suite", "id": "ord-dup", "module": "orders",
+                     "cases": [{"id": "c_new", "acceptance_id": "AC-1", "name": "重复",
+                                "mode": "read_only", "method": "GET", "path": "/orders",
+                                "expected": {"status": 200, "json_equals": {"ok": True}}}]},
+        )
+        dup_status = checkpoint(project, "evolve", payload={"action": "status"})["result"]
+        assert dup_status["items"][0]["conflict"] == "case_id_exists:c_new"
+        assert dup_status["items"][0]["risk"] == "review_medium"
+        # 未授权覆盖必须被拒
+        denied_cov = checkpoint(
+            project, "evolve",
+            payload={"action": "apply", "merge_ids": ["ord-dup"], "user_confirmed": True},
+            expect_ok=False,
+        )
+        assert denied_cov["error"]["code"] == "SUITE_CONFLICT"
+
+
+def test_l1_handoff_review_scope():
+    import hashlib
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        write(root / "user.txt", "用户原有改动")
+        write(root / "a.cs", "已编辑")
+        write(root / "new.cs", "新增")
+        sha = lambda s: hashlib.sha256(s.encode()).hexdigest()
+        files = {"a.cs": dict(before=sha("原版"), after=sha("已编辑")),
+                 "new.cs": dict(before=None, after=sha("新增")),
+                 "old.cs": dict(before=sha("已删除"), after=None)}
+        state = dict(task_id="promote", route="L2", review_risk="normal", authorization_text="确认升级",
+                     authorization_scope=dict(files=["a.cs"]))
+        payload = dict(state=state, l1_handoff=dict(head=None, files=files))
+        denied = checkpoint(root, "start", payload=payload, expect_ok=False)
+        assert denied["error"]["code"] == "AUTHORIZATION_SCOPE_VIOLATION", denied
+        state["authorization_scope"]["files"] = list(files) + ["b.cs"]
+        write(root / "a.cs", "外部改动")
+        stale = checkpoint(root, "start", payload=payload, expect_ok=False)
+        assert stale["error"]["code"] == "STALE_HANDOFF", stale
+        write(root / "a.cs", "已编辑")
+        start = checkpoint(root, "start", payload=payload)["result"]
+        assert start["changed_files"] == sorted(files) == start["l1_files"]
+        write(root / "b.cs", "后续修改")
+        row = dict(result="passed", quality="passed", review_mode="self", basis=["b.cs"], summary="审查")
+        review = dict(expected_generation=start["generation"], test_code_changed=False,
+                      evidence=dict(implementing="实现", reviewing=row))
+        missing = checkpoint(root, "review", "promote", review, expect_ok=False)
+        assert missing["error"]["code"] == "INCOMPLETE_REVIEW_SCOPE", missing
+        row["basis"].extend(files)
+        reviewed = checkpoint(root, "review", "promote", review)["result"]
+        assert reviewed["changed_files"] == sorted(row["basis"])
+        assert (root / "user.txt").read_text(encoding="utf8") == "用户原有改动"
+
+
+def test_cancel_cleanup_tracking():
+    from lxl_checkpoint import evidence
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        init_task(root, "cancel-me", ["a.cs"])
+        write(root / "a.cs", "保留")
+        cancelled = transition(root, "cancel-me", 0, "cancelled", "cancelled")["result"]
+        assert cancelled["cancel_cleanup"]["status"] == "pending"
+        assert checkpoint(root, "status")["result"]["tasks"][0]["cancel_cleanup"] == "pending"
+        payload = dict(expected_generation=1, summary="已回查", cleanup="passed", processes="none", ports=[])
+        def settle(ok=False):
+            return checkpoint(root, "settle-cancel", "cancel-me", payload, expect_ok=ok)
+        assert settle()["error"]["code"] == "CLEANUP_PENDING"
+        payload["data_cleanup"] = "verified_zero"
+        evidence.write(root, dict(schema=1, task="cancel-me", pending=["initial:delete"]))
+        assert settle()["error"]["code"] == "CLEANUP_PENDING"
+        payload["resolutions"] = {"initial:delete": "按测试编号回查为 0"}
+        payload["expected_generation"] = 0
+        assert settle()["error"]["code"] == "STALE_GENERATION"
+        payload["expected_generation"] = 1
+        final = settle(True)["result"]
+        assert final["status"] == "cancelled" and final["cancel_cleanup"]["status"] == "passed"
+        assert settle()["error"]["code"] == "INVALID_TRANSITION"
+        assert (root / "a.cs").read_text(encoding="utf8") == "保留"
+
+
+def test_service_evidence_coverage():
+    from lxl_checkpoint import delivery, common
+    service = dict(passed=True, failures=[], cases=[], ports_released=True,
+                   process=dict(exited=True, ports=[8080], tcp_ready_s=0.02, stop_method="terminate"),
+                   ports_final=[dict(port=8080, released=True)])
+    def reject(result, code):
+        try:
+            delivery.reconcile(dict(service_verify=result), "business")
+        except common.StateError as exc:
+            assert exc.code == code, exc
+        else:
+            raise AssertionError("错误接受验收结果")
+    reject(service, "COVERAGE_MISSING")
+    assert delivery.reconcile(dict(service_verify=service), "probe")["cleanup"] == "passed"
+    assert delivery.reconcile(dict(service_verify=dict(service, verify_cmd=dict(ok=True, exit_code=0))),
+                              "business")["processes"] == "exited"
+    totals = dict(passed=3, failed=0, skipped=0, cases=[], result="passed", report_sha256="a" * 64)
+    suite = dict(service, http_suite=dict(ok=True, result=totals))
+    assert delivery.reconcile(dict(service_verify=suite), "business")["report_sha256"] == "a" * 64
+    totals["passed"] = 0
+    reject(suite, "VERIFICATION_FAILED")
+    reject(dict(service, cases=[dict(passed=False)]), "VERIFICATION_FAILED")
+
+
+def test_business_finish_requires_results():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        state = dict(task_id="business", route="L2", verification_goal="business", review_risk="normal",
+                     authorization_text="确认", authorization_scope=dict(files=["a.cs"]))
+        checkpoint(root, "start", payload=dict(state=state))
+        write(root / "a.cs", "新增")
+        row = dict(result="passed", quality="passed", review_mode="self", basis=["a.cs"], summary="审查")
+        checkpoint(root, "review", "business", dict(expected_generation=2, test_code_changed=False,
+                   evidence=dict(implementing="实现", reviewing=row)))
+        payload = dict(expected_generation=4, cleanup="passed", processes="none", ports=[], report="验收",
+                       evidence=dict(verifying=dict(result="passed", review_mode="automated", summary="通过")))
+        missing = checkpoint(root, "finish", "business", payload, expect_ok=False)
+        assert missing["error"]["code"] == "COVERAGE_MISSING", missing
+        payload["business_checks"] = [dict(actual="总数为 3，预期 3", passed=True)]
+        result = checkpoint(root, "finish", "business", payload)["result"]
+        assert "总数为 3" in Path(result["report"]).read_text(encoding="utf8")
+
+
+def main():
+    tests = [
+        test_l1_handoff_review_scope,
+        test_cancel_cleanup_tracking,
+        test_service_evidence_coverage,
+        test_business_finish_requires_results,
+        test_service_verify_parse_config,
+        test_service_verify_run_and_ports,
+        test_request_deadline_and_chain,
+        test_tree_and_incomplete_scan,
+        test_service_crash_and_conflict,
+        test_port_unknown_and_suite_timeout,
+        test_optional_diagnostics_compatibility,
+        test_service_verify_assertions_template_and_bridge,
+        test_service_verify_init_profile,
+        test_service_verify_encoding_and_python_env,
+        test_service_verify_redact_strict_exit_and_unified_schema,
+        test_http_suite_config_noproxy_extracted_cleanup_and_incremental_cleanup,
+        test_evolve_draft_notice_and_merge,
+        test_profile_ports_and_start_defaults,
+        test_http_malformed_structures,
+        test_shadow_detection_compatibility,
+        test_install_recovery_diagnostics,
+        test_install_backup_folding_and_prune,
+        test_http_extract_and_cleanup,
+        test_http_base_suite_and_export,
+        test_status_overview_and_profile,
+        test_yaml_reformatted_v3_state,
+        test_lock_recovery,
+        test_changed_verification,
+        test_reauthorization,
+        test_resume_and_escalate,
+        test_batch_limits,
+        test_review_risk,
+        test_business_assertions,
+        test_http_required_fields,
+        test_compact_flow,
+        test_non_git_flow_with_authorization_guard,
+        test_l2_test_branch,
+        test_non_git_change_detection,
+        test_git_incremental_change_detection,
+        test_git_clean_status_after_restore,
+        test_git_untracked_delete_and_rule_modes,
+        test_confirmed_baseline_deletion_repair,
+        test_confirmed_baseline_deletion_guards,
+        test_git_rename_detection,
+        test_lite_storage,
+        test_manifest_tamper_is_rejected,
+        test_report_version_matches_skill,
+        test_auto_transport_and_interrupted_delivery,
+        test_curl_suite_and_report,
+    ]
+    failed = 0
+    for test in tests:
+        try:
+            test()
+            print(f"PASS {test.__name__}")
+        except Exception as exc:
+            failed += 1
+            print(f"FAIL {test.__name__}: {exc}")
+    if failed:
+        raise SystemExit(1)
+    print(f"PASS {len(tests)} tests")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

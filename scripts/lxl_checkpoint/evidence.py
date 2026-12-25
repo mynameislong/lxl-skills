@@ -1,0 +1,106 @@
+"""一项任务一份当前验收记录；报告只展示，不能改变用例结论。"""
+import hashlib
+import json
+import os
+import tempfile
+from . import common
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def location(project, task):
+    folder = project / ".lxl-skills" / "evidence"
+    if common.link(folder):
+        common.bad("UNSAFE_PATH", "验收记录目录不能是链接")
+    return folder / (digest(str(task).casefold()) + ".json")
+
+
+def load(project, task):
+    path = location(project, task)
+    if not common.link(path) and not path.exists():
+        return None
+    record = common.loads(common.read_regular(path, "INVALID_REPORT").decode("utf8"))
+    if (not isinstance(record, dict) or record.get("schema") != 1 or record.get("task") != task
+            or record.pop("checksum", None) != digest(record)):
+        common.bad("INVALID_REPORT", "验收记录归属或摘要不匹配")
+    return record
+
+
+def write(project, record):
+    path = location(project, record["task"])
+    path.parent.mkdir(exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf8") as stream:
+            json.dump(dict(record, checksum=digest(record)), stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        from pathlib import Path
+        Path(tmp).unlink(missing_ok=True)
+
+
+def binding(project, task):
+    """让 L2 报告失效于任何新一轮审查，独立验收没有开发检查点。"""
+    if not isinstance(task, str) or not common.TASK.fullmatch(task):
+        return None
+    folder = project / ".lxl-skills" / "state"
+    if common.link(folder):
+        common.bad("UNSAFE_PATH", "检查点目录不能是链接")
+    path = folder / (task + ".md")
+    if path.exists() or common.link(path):
+        return hashlib.sha256(common.read_regular(path, "INVALID_STATE")).hexdigest()
+    return None
+
+
+def require_latest(project, task, path, revision, request):
+    record = load(project, task)
+    if not record:
+        return None
+    if record.get("service_required") and record.get("service_passed") is not True:
+        common.bad("VERIFICATION_FAILED", "外层服务验收及清理尚未全部通过")
+    if (record["report"] != path.relative_to(project).as_posix() or record["revision"] != revision
+            or record["result"] != "passed" or record["pending"] or not path.is_file()
+            or record["sha256"] != request.get("report_sha256")
+            or record["binding"] != binding(project, task)):
+        common.bad("INVALID_REPORT", "只允许交付当前检查点对应的最新完整通过轮次")
+    return record
+
+
+def incomplete_runs(project):
+    """总览覆盖独立验收；PID 或锁存在都不足以授权清理，不自动删除标记。"""
+    folder = project / ".lxl-skills" / "deliveries"
+    if common.link(folder):
+        common.bad("UNSAFE_PATH", "报告目录不能是链接")
+    rows = []
+    for marker in folder.glob(".suite-*.running"):
+        row = {"marker": marker.name, "next_action": "核对进程、目标和写入归属，再按授权回查"}
+        try:
+            data = {}
+            for line in common.read_regular(marker, "INVALID_REPORT").decode("utf8").splitlines():
+                data.update(common.loads(line))
+            row["results"] = data.get("results", {})
+            row.update({k: data.get(k) for k in ("pid", "task", "report", "cases", "run", "phase", "cleanup")})
+            row["state"] = "lock_present" if marker.with_suffix(".lock").exists() else "interrupted"
+        except (common.StateError, OSError, ValueError, AttributeError):
+            row["state"] = "unknown"
+        rows.append(row)
+    return rows
+
+
+def finalize_service(project, suite, result):
+    """仅结束本次嵌套轮次；若已有下一轮，不得用迟到的旧结果覆盖。"""
+    nested = (result.get("http_suite") or {}).get("result") or {}
+    if not nested.get("report_sha256"):
+        return
+    path = project / nested["report"]
+    task = suite.get("task_id") or path.stem
+    with common.report_guard(project / ".lxl-skills" / "deliveries", task, path):
+        record = load(project, task)
+        if not record or record["sha256"] != nested["report_sha256"]:
+            common.bad("STALE_GENERATION", "服务验收对应的批测轮次已变更")
+        record["service_passed"] = result["passed"]
+        write(project, record)
