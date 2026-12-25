@@ -2,7 +2,7 @@
 
 **lxl-skills** 是一套面向 Codex 和 Claude Code 的中文软件开发技能。你可以让它结合需求文档、截图和项目代码定位问题，确认方案后再修改代码、运行测试并核对业务结果。
 
-[使用手册](USAGE.md) · [技能规则](SKILL.md) · [更新记录](CHANGELOG.md)
+[使用手册](USAGE.md) · [技能规则](SKILL.md) · [更新记录](CHANGELOG.md) · [MIT 许可](LICENSE)
 
 ## 安装
 
@@ -95,3 +95,7 @@ $lxl-skills fix 修复物料列表按供应商筛选后总数仍显示全部物�
 | Bash | `bash ./scripts/install.sh --sync --dry-run` | `bash ./scripts/install.sh --sync` |
 
 同步完成后，在业务项目中新开会话使用新版。自定义安装路径、备份和卸载步骤见[安装和查版本](USAGE.md#安装和查版本)。
+
+## 许可
+
+本项目采用 [MIT License](LICENSE)。
