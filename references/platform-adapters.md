@@ -4,8 +4,9 @@
 
 ## 配置与环境
 
-- 仅从目标服务 `appsettings.json` 提取必要配置；含 BOM 或 `//`、`/* */` 注释时，统一用 `python scripts/service_verify.py parse-config --file <路径>` 脱敏解析，禁止手写正则 `re.sub`。禁止用环境变量或额外文件补齐覆盖，严禁输出明文凭据、连接串、Cookie 或 Token。
-- 默认按目标服务 `appsettings.json` 核对本地测试环境。缺配置、目标不明或生产环境时停止。发请求前以启动记录、进程与监听核实目标一致。
+- **默认走目标服务 `appsettings.json`，除非用户明确指定走 `appsettings.Development.json`**。仅从已选定的配置文件提取必要配置；含 BOM 或 `//`、`/* */` 注释时，统一用 `python scripts/service_verify.py parse-config --file <路径>` 脱敏解析，禁止手写正则 `re.sub`。未获指定时禁止用环境变量或额外文件补齐覆盖，严禁输出明文凭据、连接串、Cookie 或 Token。
+- **ASP.NET Core 等带 `Properties/launchSettings.json` 的项目**：默认走 `appsettings.json` 时，启动必须加 `--no-launch-profile`（避免默认走 `Development` 覆盖加载 `appsettings.Development.json`）；仅在用户明确指定走 `appsettings.Development.json` 时，才使用 `Development` 配置启动。缺配置、目标不明或生产环境时停止。发请求前以启动记录、进程与监听核实目标一致。
+- **DDL 授权严格绑定已核对的唯一目标库**：若启动或核对过程中发现配置指向了另一套数据库，必须立即停止并请用户确认，严禁未经重新授权对第二个库顺手执行 DDL。
 
 ## Web API 与一键闭环验收
 

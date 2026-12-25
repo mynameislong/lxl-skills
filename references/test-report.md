@@ -6,9 +6,9 @@
 
 需要启停服务并生成 L2 交付报告时，优先在 `scripts/service_verify.py run --input -` 中配置 `http_suite` 字段一站式闭环（`service_verify.py template --mode l2` 可取模板）；目标服务已在运行时可直接执行 `python scripts/http_suite.py --root <项目> --input -` 从标准输入读取 `{"suite":{...}}`。填写 `task_id`、`requirement_revision`、`base_url`、`config_source`、`report`（`.lxl-skills/deliveries/<taskId>.md`）、`cases` 和 `redact`（需脱敏的值），可用 `delivery` 传入开发、审查、修复和清理摘要。超过 8192 字符的响应展示节选，完整正文用于断言。若用例依赖动态 ID 且需穿插数据库核对，优先用 `service_verify.py` 的 `setup_cmd`/`verify_cmd`/`cleanup_cmd` 一次执行并输出逐项证据，避免逐用例落盘 JSON 和串行多轮 `curl`。
 
-至少 3 个 API 用例优先使用 `scripts/http_suite.py` 一次批跑。1～2 个独立请求可直接用已授权的 curl。独立只读用例并发，写入、共享夹具及依赖用例串行。禁止逐用例写文件再逐条执行。
+至少 3 个 API 用例优先使用 `scripts/http_suite.py` 一次批跑。1～2 个独立请求可直接用已授权的 curl。独立只读用例并发，写入、共享夹具及依赖用例串行。禁止逐用例写文件再逐条执行，**禁止通读 `scripts/*.py` 源码猜字段**（统一用 `service_verify.py template --mode l2` 获取最小骨架）。常规功能控制在 **15～25 个高覆盖核心用例**，同类 400 参数校验选代表性反例，避免把几十个用例串在同一条长 `depends_on` 链上；`http_suite.py` 默认拦截超过 30 个的新编排用例（大型回归请用 `--base-suite`，确需压测或超规批测时显式传 `allow_large_suite: true`）。
 
-批量执行前先预检一个代表性请求，核对方法、路径、编码、认证和显式请求头。JSON 请求体按契约设置 `Content-Type`。读取型预检失败时先修正测试输入，写请求可能已生效时先查询实际状态，不能直接重跑或把请求格式错误判定为业务失败。
+批量执行前先预检一个代表性请求（写接口验收须含 JSON 写请求预检），核对方法、路径、编码、认证和显式请求头。JSON 对象/数组 `body` 须显式设置 `Content-Type`（如 `application/json`，缺失会在 `validate_suite` 阶段被直接拦截）。读取型预检失败时先修正测试输入，写请求可能已生效时先查询实际状态，不能直接重跑或把请求格式错误判定为业务失败。
 
 ```markdown
 ---

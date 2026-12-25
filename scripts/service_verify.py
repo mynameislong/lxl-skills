@@ -966,16 +966,28 @@ def op_template(args):
                                 {
                                     "id": "c1",
                                     "acceptance_id": "AC-01",
-                                    "name": "示例用例",
+                                    "name": "示例只读用例",
                                     "mode": "read_only",
                                     "method": "GET",
                                     "path": "/api/health",
                                     "expected": {"status": 200, "text_contains": ["ok"]},
-                                }
+                                },
+                                {
+                                    "id": "c2",
+                                    "acceptance_id": "AC-02",
+                                    "name": "示例 JSON 写用例",
+                                    "mode": "write_isolated",
+                                    "method": "POST",
+                                    "path": "/api/items",
+                                    "headers": {"Content-Type": "application/json"},
+                                    "body": {"code": "TEST_DEMO_01"},
+                                    "expected": {"status": 200, "json_equals": {"ok": True}},
+                                },
                             ],
                         }
                     },
                 },
+                "verify_cmd": None,
                 "cleanup_cmd": None,
             },
         }

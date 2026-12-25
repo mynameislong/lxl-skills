@@ -622,6 +622,10 @@ def test_curl_suite_and_report():
             # 独立的压测计划使用各自任务，避免将订单验收替换成回显用例。
             for size in (10, 100):
                 suite.update(task_id=f"echo-{size}", report=f".lxl-skills/deliveries/echo-{size}.md")
+                if size > 30:
+                    suite["allow_large_suite"] = True
+                else:
+                    suite.pop("allow_large_suite", None)
                 report = project / suite["report"]
                 # 每条回显必须与自己的请求匹配，同时检查重跑后只有一份报告。
                 suite["cases"] = [dict(original, id=f"ECHO-{i}", body={"value": i},
@@ -659,6 +663,7 @@ def test_curl_suite_and_report():
             import http_suite as http
             suite.pop("incremental")
             suite.pop("report_sha256")
+            suite.pop("allow_large_suite", None)
             suite["task_id"] = "standalone"
             suite["report"] = ".lxl-skills/deliveries/standalone.md"
             rule = {"count": 1, "all": {"orderNo": "SO-0142"}, "unique": "orderNo"}
@@ -681,6 +686,24 @@ def test_curl_suite_and_report():
                 else:
                     raise AssertionError(f"漏填 {field} 仍执行")
                 assert requests == before and not (project / alternate["report"]).exists()
+            no_ct = dict(id="no-ct", name="缺Content-Type", acceptance_id="AC1", method="POST",
+                         mode="write_isolated", path="/echo", body={"value": 1},
+                         expected={"status": 200, "json_equals": {"value": 1}})
+            try:
+                http.execute(project, {"suite": dict(alternate, cases=[query, no_ct])})
+            except http.SuiteError as exc:
+                assert exc.code == "INVALID_CASE" and "Content-Type" in str(exc), exc
+            else:
+                raise AssertionError("JSON 对象 body 缺 Content-Type 仍执行")
+            assert requests == before and not (project / alternate["report"]).exists()
+            too_many = [dict(query, id=f"R-{i:02}") for i in range(31)]
+            try:
+                http.execute(project, {"suite": dict(alternate, cases=too_many)})
+            except http.SuiteError as exc:
+                assert exc.code == "INVALID_SUITE" and "30" in str(exc), exc
+            else:
+                raise AssertionError("超过 30 个业务用例未被默认上限拦截")
+            assert requests == before and not (project / alternate["report"]).exists()
             alternate["cases"] = [error_case]
             failed = http.execute(project, {"suite": alternate})
             text = (project / alternate["report"]).read_text(encoding="utf8")

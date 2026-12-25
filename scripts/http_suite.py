@@ -337,7 +337,7 @@ def validate_suite(root, payload):
     return suite
 
 
-def _prepare_suite(root, payload):
+def _prepare_suite(root, payload, *, allow_large=False):
     if not isinstance(payload, dict):
         bad("INVALID_INPUT", "验收输入必须是对象")
     suite = payload.get("suite")
@@ -366,6 +366,12 @@ def _prepare_suite(root, payload):
     cases = suite.get("cases")
     if not isinstance(cases, list) or not cases:
         bad("INVALID_SUITE", "suite.cases must be a non-empty list")
+    allow_large_opt = suite.get("allow_large_suite", False)
+    if not isinstance(allow_large_opt, bool):
+        bad("INVALID_SUITE", "allow_large_suite 必须为布尔值")
+    if len(cases) > 30 and not allow_large and not allow_large_opt:
+        bad("INVALID_SUITE",
+            f"单次业务用例数（{len(cases)}）超过默认上限 30：请合并同类 400 参数反例与冗余回查，控制在 15～25 个高覆盖核心用例内；确需大型回归或压测时请使用 --base-suite 或显式设置 allow_large_suite=true")
     # 先检查标识类型，避免集合运算把可修正的输入错误变成未处理异常。
     ids = []
     for case in cases:
@@ -489,6 +495,9 @@ def request_body(case):
     body_text = None
     if body is not None:
         if isinstance(body, (dict, list)):
+            headers = case.get("headers") or {}
+            if not any(name.lower() == "content-type" for name in headers):
+                bad("INVALID_CASE", f"Case {case['id']} 使用 JSON 对象/数组请求体时必须显式设置 Content-Type 请求头（如 application/json）")
             body_text = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
         elif isinstance(body, str):
             body_text = body
@@ -1248,7 +1257,7 @@ def execute(root, payload, *, details=False, base_suite=None, export_suite=None,
             merged_suite["cleanup"] = list(base_cleanup) + list(current_cleanup)
         payload = {**payload, "suite": merged_suite}
     prepared = time.perf_counter() if diagnostics else None
-    config, order = _prepare_suite(root, payload)
+    config, order = _prepare_suite(root, payload, allow_large=bool(base_suite))
     suite = dict(config, _order=order)
     suite["_cleanup_ids"] = {c["id"] for c in suite.get("cleanup", [])}
     if type(suite.get("batch_timeout_seconds", 300)) is not int or suite.get("batch_timeout_seconds", 300) <= 0:
