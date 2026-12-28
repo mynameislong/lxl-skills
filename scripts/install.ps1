@@ -2,6 +2,7 @@
   [string]$Source = (Split-Path -Parent $PSScriptRoot),
   [string]$ClaudeDir,
   [string]$CodexDir,
+  [string]$AntigravityDir,
   [switch]$Sync,
   [switch]$Doctor,
   [switch]$Validate,
@@ -200,10 +201,15 @@ function Get-InstallState($Entry) {
   return 'stale'
 }
 
+$customDirs = [bool]($ClaudeDir -or $CodexDir)
 if (-not $ClaudeDir) { $ClaudeDir = Join-Path $(if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }) 'skills' }
 $agentsRoot = Join-Path $HOME '.agents/skills'
 if (-not $CodexDir) {
   $CodexDir = if ($env:CODEX_HOME) { Join-Path $env:CODEX_HOME 'skills' } else { $agentsRoot }
+}
+$defaultAntigravityDir = Join-Path $HOME '.gemini/config/skills'
+if (-not $AntigravityDir -and -not $customDirs -and (Test-Path -LiteralPath $defaultAntigravityDir -PathType Container)) {
+  $AntigravityDir = $defaultAntigravityDir
 }
 
 function New-InstallEntry([string]$Platform, [string]$Directory) {
@@ -222,9 +228,17 @@ function New-InstallEntry([string]$Platform, [string]$Directory) {
 }
 
 $entries = @(New-InstallEntry 'claude' $ClaudeDir; New-InstallEntry 'codex' $CodexDir)
-if ($entries[0].Root.Equals($entries[1].Root, $pathComparison) -or $entries[0].Root.StartsWith($entries[1].Root + '\', $pathComparison) -or
-    $entries[1].Root.StartsWith($entries[0].Root + '\', $pathComparison) -or $entries[0].Root.Equals($entries[1].Maintenance, $pathComparison) -or
-    $entries[1].Root.Equals($entries[0].Maintenance, $pathComparison)) { throw '请为 Claude Code 和 Codex 使用互相独立的目录。' }
+if ($AntigravityDir) { $entries += New-InstallEntry 'antigravity' $AntigravityDir }
+for ($i = 0; $i -lt $entries.Count; $i++) {
+  for ($j = $i + 1; $j -lt $entries.Count; $j++) {
+    $a = $entries[$i]; $b = $entries[$j]
+    if ($a.Root.Equals($b.Root, $pathComparison) -or $a.Root.StartsWith($b.Root + '\', $pathComparison) -or
+        $b.Root.StartsWith($a.Root + '\', $pathComparison) -or $a.Root.Equals($b.Maintenance, $pathComparison) -or
+        $b.Root.Equals($a.Maintenance, $pathComparison)) {
+      throw "请为不同客户端使用互相独立的目录：$($a.Platform) 与 $($b.Platform)。"
+    }
+  }
+}
 
 $stateLabels = @{ missing = '未安装'; link = '链接指向当前源'; copy = '副本校验通过'; stale = '副本待同步或有本地改动'; foreign = '已有内容，来源不匹配' }
 $stateLabels.legacyLink = '链接指向当前源，需用 -Sync 迁移为 Claude 副本'
@@ -259,9 +273,10 @@ if ($Doctor) {
     }
     if ($state -notin @('copy', 'link')) { $healthy = $false }
   }
+  $codexEntry = $entries | Where-Object Platform -eq 'codex' | Select-Object -First 1
   foreach ($directory in @($agentsRoot, (Join-Path $HOME '.codex/skills'))) {
     $alternate = Get-AbsolutePath $directory
-    if ($alternate.Equals($entries[1].Root, $pathComparison)) { continue }
+    if ($codexEntry -and $alternate.Equals($codexEntry.Root, $pathComparison)) { continue }
     $other = Join-Path $alternate $skillName
     if (Get-ExistingItem $other) {
       $state = Get-InstallState ([pscustomobject]@{ Platform = 'codex'; Root = $alternate; Path = $other })

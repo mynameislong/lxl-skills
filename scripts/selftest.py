@@ -3151,8 +3151,39 @@ def test_side_effects_authorization_guard():
             raise AssertionError("未授权写库时 reconcile 不应放行 data_writes")
 
 
+def test_install_antigravity_sync_and_doctor():
+    """验证 install.ps1 对 Antigravity 副本的安装、Doctor 体检、变更检测与 Sync 同步。"""
+    if os.name != "nt":
+        print("SKIP Windows Antigravity 安装测试：当前宿主不是 Windows")
+        return
+    installer = SCRIPT.with_name("install.ps1")
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp)
+        claude = project / "claude-skills"
+        codex = project / "codex-skills"
+        agy = project / "antigravity-skills"
+        base = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(installer),
+                "-ClaudeDir", str(claude), "-CodexDir", str(codex), "-AntigravityDir", str(agy)]
+        inst = subprocess.run(base, capture_output=True, text=True)
+        assert inst.returncode == 0, inst.stdout + inst.stderr
+        assert "antigravity | 安装" in inst.stdout
+        assert (agy / "lxl-skills" / ".lxl-skills-install").is_file()
+        assert "disable-model-invocation:" not in (agy / "lxl-skills" / "SKILL.md").read_text(encoding="utf-8")
+        doc = subprocess.run(base + ["-Doctor"], capture_output=True, text=True)
+        assert doc.returncode == 0 and "antigravity | 副本校验通过" in doc.stdout, doc.stdout + doc.stderr
+        # 修改反重力副本中任意包内文件后，Doctor 应识别为待同步，-Sync 应恢复并备份。
+        write(agy / "lxl-skills" / "USAGE.md", "drifted")
+        stale = subprocess.run(base + ["-Doctor"], capture_output=True, text=True)
+        assert stale.returncode != 0 and "antigravity | 副本待同步或有本地改动" in stale.stdout, stale.stdout
+        synced = subprocess.run(base + ["-Sync"], capture_output=True, text=True)
+        assert synced.returncode == 0 and "antigravity | 同步并备份" in synced.stdout, synced.stdout + synced.stderr
+        doc2 = subprocess.run(base + ["-Doctor"], capture_output=True, text=True)
+        assert doc2.returncode == 0 and "antigravity | 副本校验通过" in doc2.stdout, doc2.stdout + doc2.stderr
+
+
 def main():
     tests = [
+        test_install_antigravity_sync_and_doctor,
         test_side_effects_authorization_guard,
         test_l2_tracked_and_ignored,
         test_draft_cleanup_conflicts,
