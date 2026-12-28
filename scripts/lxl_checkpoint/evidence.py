@@ -31,7 +31,13 @@ def load(project, task):
 def write(project, record):
     path = location(project, record["task"])
     path.parent.mkdir(exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        fd, tmp = tempfile.mkstemp(dir=path.parent)
+    except FileNotFoundError:
+        # 另一个任务刚结束，可能已移走空目录。
+        path = location(project, record["task"])
+        path.parent.mkdir(exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf8") as stream:
             json.dump(dict(record, checksum=digest(record)), stream, ensure_ascii=False)
@@ -56,10 +62,45 @@ def binding(project, task):
     return None
 
 
+def task_side_effects(project, task):
+    """读取关联检查点显式声明的副作用授权；无检查点或未显式声明返回 None。"""
+    if not isinstance(task, str) or not common.TASK.fullmatch(task):
+        return None
+    folder = project / ".lxl-skills" / "state"
+    if common.link(folder):
+        common.bad("UNSAFE_PATH", "检查点目录不能是链接")
+    path = folder / (task + ".md")
+    if not common.link(path) and not path.exists():
+        return None
+    text = common.read_regular(path, "INVALID_STATE").decode("utf8")
+    if not text.startswith("---\n"):
+        return None
+    header = text[4:].partition("\n---\n")[0]
+    try:
+        data = common.loads(header)
+    except common.StateError:
+        return None
+    scope = data.get("authorization_scope") if isinstance(data, dict) else None
+    if isinstance(scope, dict) and isinstance(scope.get("side_effects"), list):
+        return frozenset(scope["side_effects"])
+    return None
+
+
+def config_digest(project, source):
+    from .manifest import digest_file
+    result = digest_file(project, source)
+    if not result:
+        common.bad("INVALID_CONFIG", "配置文件不存在")
+    return result
+
+
 def require_latest(project, task, path, revision, request):
     record = load(project, task)
     if not record:
         return None
+    if (not record.get("config_source") or record.get("config_sha256") !=
+            config_digest(project, record["config_source"])):
+        common.bad("INVALID_REPORT", "配置变化或缺少配置摘要，须全量重验")
     if record.get("service_required") and record.get("service_passed") is not True:
         common.bad("VERIFICATION_FAILED", "外层服务验收及清理尚未全部通过")
     if (record["report"] != path.relative_to(project).as_posix() or record["revision"] != revision

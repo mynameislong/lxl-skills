@@ -129,6 +129,17 @@ def _parse_md_draft(path: Path) -> dict:
     }
 
 
+def check_draft_ids(cases, cleanup):
+    if not isinstance(cleanup, list):
+        common.bad("INVALID_DRAFT", "cleanup 必须是数组")
+    seen = set()
+    for row in cases + cleanup:
+        key = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(key, str) or not DRAFT_ID.fullmatch(key) or key in seen:
+            common.bad("INVALID_DRAFT", "业务和清理用例须有有效、唯一的编号")
+        seen.add(key)
+
+
 def _parse_suite_draft(path: Path) -> dict:
     raw = common.read_regular(path, "INVALID_DRAFT").decode("utf-8")
     data = common.loads(raw)
@@ -140,19 +151,25 @@ def _parse_suite_draft(path: Path) -> dict:
     cases = data.get("cases")
     if not isinstance(cases, list) or not cases:
         common.bad("INVALID_DRAFT", f"套件草案缺少非空 cases：{path.name}")
+    if not MODULE_NAME.fullmatch(module):
+        common.bad("INVALID_DRAFT", "无效模块")
+    cleanup = data.get("cleanup", [])
+    check_draft_ids(cases, cleanup)
     created_dt = _parse_ts(data.get("created_at"))
     if created_dt is None:
         created_dt = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
     return {
         "id": str(data.get("id") or path.stem),
         "kind": "suite",
-        "risk": "auto_low",
+        "risk": "review_medium" if data.get("cleanup") or any(
+            not isinstance(c, dict) or c.get("mode") != "read_only" or c.get("method") not in ("GET", "HEAD")
+            for c in cases) else "auto_low",
         "module": module,
         "title": str(data.get("title") or f"{module} 新增 {len(cases)} 条回归用例"),
         "task_id": data.get("task_id"),
         "config_source": data.get("config_source"),
         "cases": cases,
-        "cleanup": data.get("cleanup") if isinstance(data.get("cleanup"), list) else [],
+        "cleanup": cleanup,
         "created_at": created_dt.isoformat(timespec="seconds"),
         "path": path,
     }
@@ -165,7 +182,7 @@ def _load_existing_suite_ids(project: Path, module: str) -> set[str]:
     try:
         data = common.loads(suite_path.read_bytes().decode("utf-8"))
         return {
-            c["id"] for c in (data.get("cases") or [])
+            c["id"] for c in (data.get("cases") or []) + (data.get("cleanup") or [])
             if isinstance(c, dict) and isinstance(c.get("id"), str)
         }
     except Exception:
@@ -234,7 +251,7 @@ def _scan_drafts(project: Path, *, now: datetime | None = None,
             item["expired"] = age_days >= EXPIRE_DAYS
             existing_ids = _load_existing_suite_ids(project, item["module"])
             overlap = sorted({
-                c["id"] for c in item["cases"]
+                c["id"] for c in item["cases"] + item["cleanup"]
                 if isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"] in existing_ids
             })
             if overlap:
@@ -314,12 +331,23 @@ def _merge_suite_item(project: Path, item: dict, *, allow_overwrite: bool = Fals
             if common.link(target) or not target.is_file():
                 common.bad("UNSAFE_EVOLVE_PATH", str(target))
             existing = common.loads(target.read_bytes().decode("utf-8"))
-            if not isinstance(existing, dict) or not isinstance(existing.get("cases"), list):
+            if (not isinstance(existing, dict) or not isinstance(existing.get("cases"), list)
+                    or not isinstance(existing.get("cleanup", []), list)
+                    or any(not isinstance(c, dict) or not isinstance(c.get("id"), str)
+                           for c in existing.get("cleanup", []))):
                 common.bad("INVALID_SUITE", f"现有套件格式无效：{target.name}")
         else:
             existing = {"schema_version": 1, "cases": []}
             if item.get("config_source"):
                 existing["config_source"] = item["config_source"]
+        if __package__ and "." in __package__:
+            from .. import http_suite
+        else:
+            import http_suite
+        if any("retry_cleanup" in row or "resolves_cleanup" in row for row in item["cleanup"]):
+            common.bad("INVALID_DRAFT", "历史核销或重试删除不可合入回归套件")
+        if _has_obvious_secret(item):
+            common.bad("SECRET_DETECTED", "回归草案未脱敏")
         existing_map = {
             c["id"]: i for i, c in enumerate(existing["cases"])
             if isinstance(c, dict) and isinstance(c.get("id"), str)
@@ -328,8 +356,6 @@ def _merge_suite_item(project: Path, item: dict, *, allow_overwrite: bool = Fals
         updated = 0
         for case in item["cases"]:
             cid = case.get("id")
-            if not isinstance(cid, str) or not DRAFT_ID.fullmatch(cid):
-                common.bad("INVALID_DRAFT", f"无效用例 id：{cid!r}")
             if cid in existing_map:
                 if not allow_overwrite:
                     common.bad("SUITE_CONFLICT", f"用例 {cid} 已存在于 {target.name}，覆盖需 user_confirmed 与 allow_overwrite=true")
@@ -343,9 +369,14 @@ def _merge_suite_item(project: Path, item: dict, *, allow_overwrite: bool = Fals
             cur_cleanup = existing.setdefault("cleanup", [])
             clean_ids = {c.get("id") for c in cur_cleanup if isinstance(c, dict)}
             for citem in item["cleanup"]:
-                if isinstance(citem, dict) and citem.get("id") not in clean_ids:
-                    cur_cleanup.append(citem)
-                    clean_ids.add(citem.get("id"))
+                if not isinstance(citem, dict) or citem.get("id") in clean_ids:
+                    common.bad("SUITE_CONFLICT", "清理编号冲突，须先改名并同步依赖")
+                cur_cleanup.append(citem)
+                clean_ids.add(citem.get("id"))
+        try:
+            http_suite.validate_plan(existing, allow_large=True)
+        except http_suite.SuiteError as exc:
+            common.bad(exc.code, str(exc))
         _atomic_write_text(suites_dir, target.name, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
     archived = _archive_draft(project, item)
     return {
@@ -446,7 +477,8 @@ def op_evolve(project: Path, request: dict) -> dict:
                 "created_at": created_at,
                 "cases": cases,
             }
-            if isinstance(request.get("cleanup"), list) and request["cleanup"]:
+            check_draft_ids(cases, request.get("cleanup", []))
+            if request.get("cleanup"):
                 payload["cleanup"] = request["cleanup"]
             path = _atomic_write_text(folder, f"{module}-{draft_id}.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
             return {"action": "record", "kind": kind, "id": draft_id, "path": path.relative_to(project).as_posix()}
@@ -490,10 +522,14 @@ def op_evolve(project: Path, request: dict) -> dict:
             common.bad("INVALID_INPUT", "merge_ids 和 discard_ids 须为字符串数组")
         if not merge_ids and not discard_ids:
             common.bad("INVALID_INPUT", "至少指定一个 merge_ids 或 discard_ids")
-        if set(merge_ids) & set(discard_ids):
-            common.bad("INVALID_INPUT", "同一草案不能同时出现在 merge_ids 和 discard_ids")
         scan = _scan_drafts(project)
         by_id = {i["id"]: i for i in scan["items"]}
+        selected = merge_ids + discard_ids
+        if any(not isinstance(key, str) for key in selected):
+            common.bad("INVALID_INPUT", "草案编号须为字符串")
+        if len(selected) != len(set(selected)) or any(
+                sum(row["id"] == key for row in scan["items"]) > 1 for key in selected):
+            common.bad("SUITE_CONFLICT", "草案编号重复，须先核对归属")
         missing = [x for x in (*merge_ids, *discard_ids) if x not in by_id]
         if missing:
             common.bad("DRAFT_NOT_FOUND", f"未找到草案：{missing}")
@@ -502,6 +538,8 @@ def op_evolve(project: Path, request: dict) -> dict:
         # 先整批预检，避免部分合并后才因高风险或未确认报错。
         for did in merge_ids:
             item = by_id[did]
+            if item["kind"] == "suite" and "cases" not in item:
+                common.bad("INVALID_DRAFT", "请先修复损坏的回归草案")
             if item["risk"] == "skill_high" or item["kind"] == "improvement":
                 common.bad(
                     "SKILL_SELF_EDIT_FORBIDDEN",

@@ -75,7 +75,7 @@ $lxl-skills dev 给订单列表增加按供应商编码筛选
 
 - **确认方案后默认授权**：仅限按 `appsettings.json`（除非指定 `appsettings.Development.json`）本地构建、本任务服务启停、写入带唯一前缀的测试数据并物理清理（残留 = 0）；只需静态检查请注明“只读验证”。
 - **必须单独明确授权**：执行 DDL（默认仅交付 SQL）、改删已有业务数据、改生产配置、扩大文件范围、新增依赖、部署发布及 Git 提交/推送/合并。详见 [核心执行边界](SKILL.md#核心执行边界)、[建表与改表规则](references/database-schema.md)、[PostgreSQL 规范](references/database-postgresql.md)。
-- **产物位置**：L1 直接在会话交付；L2 在业务项目目录生成检查点 `.lxl-skills/state/<taskId>.md` 与交付报告 `.lxl-skills/deliveries/<taskId>.md`。
+- **产物位置**：L1 直接在会话交付；L2 在业务项目目录生成检查点 `.lxl-skills/state/<taskId>.md` 与交付报告 `.lxl-skills/deliveries/<taskId>.md`。成功后保留全部报告、画像、经验和套件，只清理本任务状态、临时证据和空目录。
 
 ## 更新
 

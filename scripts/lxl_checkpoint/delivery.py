@@ -7,14 +7,16 @@ import uuid
 
 from . import evidence
 from .verification import pending_cleanup
-from .common import TASK, bad, link, lock, read_regular, report_guard
+from .common import bad, link, read_regular, remove_empty, report_guard
+from .flow import allowed_side_effects, nonempty
 
-REPORT_VERSION = "2.7.0"
-REPORT_VERSIONS = ("2.6.1", "2.6.2", "2.6.7", "2.6.8", "2.6.9", "2.6.10", "2.6.11", "2.6.12", "2.6.13", "2.6.14", "2.6.15", "2.6.16", REPORT_VERSION)
+REPORT_VERSION = "2.8.0"
+REPORT_VERSIONS = ("2.6.1", "2.6.2", "2.6.7", "2.6.8", "2.6.9", "2.6.10", "2.6.11", "2.6.12", "2.6.13", "2.6.14", "2.6.15", "2.6.16", "2.7.0", REPORT_VERSION)
 
 
-def reconcile(request, goal=None):
+def reconcile(request, goal=None, scope=None):
     """自动执行的事实优先；不允许显式失败与手填成功同时进入交付。"""
+    allowed = allowed_side_effects(scope)
     if "business_checks" in request or (goal == "business" and "service_verify" not in request
                                         and not request.get("report_sha256")):
         checks = request.get("business_checks")
@@ -25,18 +27,37 @@ def reconcile(request, goal=None):
     if "service_verify" not in request:
         if goal == "probe":
             bad("COVERAGE_MISSING", "纯启服任务缺少服务执行结果")
+        if (request.get("processes") == "exited" or request.get("ports")) and "service_start" not in allowed:
+            bad("AUTHORIZATION_SCOPE_VIOLATION", "当前任务未授权启动服务")
         return request
+    if "service_start" not in allowed:
+        bad("AUTHORIZATION_SCOPE_VIOLATION", "当前任务未授权启动服务")
     sv = request["service_verify"]
     if not isinstance(sv, dict) or sv.get("passed") is not True or sv.get("failures"):
         bad("VERIFICATION_FAILED", "服务验收未通过，保留检查点")
     proc = sv.get("process")
+    final = sv.get("ports_final")
     if (not isinstance(proc, dict) or proc.get("exited") is not True or sv.get("ports_released") is not True
-            or proc.get("stop_method") in ("already_exited", "unconfirmed") or not isinstance(proc.get("ports"), list)
-            or any(r.get("released") is not True for r in sv.get("ports_final", []))):
+            or not nonempty(proc.get("stop_method")) or proc["stop_method"] in ("already_exited", "unconfirmed")
+            or not isinstance(proc.get("ports"), list) or not proc["ports"] or not isinstance(final, list)
+            or any(type(p) is not int for p in proc["ports"])
+            or any(not isinstance(r, dict) or r.get("released") is not True or type(r.get("port")) is not int for r in final)
+            or sorted(proc["ports"]) != sorted(r["port"] for r in final)):
         bad("CLEANUP_PENDING", "进程或端口证据不完整")
-    if any(sv.get(k) is not None and (not isinstance(sv[k], dict) or sv[k].get("ok") is not True
-                                    or sv[k].get("exit_code") != 0) for k in ("setup", "cleanup", "verify_cmd")):
-        bad("VERIFICATION_FAILED", "辅助命令未通过")
+    if goal == "probe" and (type(proc.get("tcp_ready_s")) not in (float, int) or proc["tcp_ready_s"] < 0):
+        bad("COVERAGE_MISSING", "缺少成功的探活记录")
+    if sv.get("data_writes") is True or sv.get("data_cleanup", "none") != "none":
+        if "db_write" not in allowed:
+            bad("AUTHORIZATION_SCOPE_VIOLATION", "当前任务未授权写入测试数据")
+        cleanup = sv.get("cleanup")
+        if (sv.get("data_cleanup") != "verified_zero" or not isinstance(cleanup, dict)
+                or type(cleanup.get("remaining")) is not int or cleanup["remaining"] != 0):
+            bad("CLEANUP_PENDING", "测试数据未核实零残留")
+    for name in ("setup", "cleanup", "verify_cmd"):
+        command = sv.get(name)
+        if command is not None and (not isinstance(command, dict) or command.get("ok") is not True
+                                    or type(command.get("exit_code")) is not int or command["exit_code"] != 0):
+            bad("VERIFICATION_FAILED", "辅助命令未通过")
     cases = sv.get("cases", [])
     if not isinstance(cases, list) or any(not isinstance(r, dict) or r.get("passed") is not True for r in cases):
         bad("VERIFICATION_FAILED", "存在失败的业务用例")
@@ -89,24 +110,47 @@ def check_cleanup(request):
                     time.sleep(0.1)
 
 
-def prune_reports(folder, current):
-    # 只清理工具签发且内容未被编辑的成功报告。
-    owned = []
-    for path in folder.glob("*.md"):
-        if path == current or not TASK.fullmatch(path.stem) or link(path) or not path.is_file():
-            continue
-        raw = path.read_bytes()
-        marker, _, body = raw.partition(b"\n")
-        digest = hashlib.sha256(body).hexdigest()
-        markers = {
-            f"<!-- lxl-{version} {path.stem} {digest} -->".encode()
-            for version in REPORT_VERSIONS
-        }
-        if marker in markers and not (folder.parent / "state" / path.name).exists():
-            owned.append((path.stat().st_mtime_ns, path, hashlib.sha256(raw).digest()))
-    for _, path, digest in sorted(owned)[:-9]:
-        if not link(path) and hashlib.sha256(path.read_bytes()).digest() == digest:
+def coverage(data, request, latest):
+    if not data.get("evidence_version"):
+        return []
+    goal = data["verification_goal"]
+    service = request.get("service_verify", {})
+    if goal == "probe":
+        return [f"- TCP 探活成功 · {service['process']['tcp_ready_s']} 秒"]
+    if goal == "artifact":
+        if not data["changed_files"]:
+            bad("COVERAGE_MISSING", "文件交付未发现相对基线的实际变更")
+        entries = data["manifest_meta"]["current"]["entries"]
+        return [f"- 文件 · {name} · {entries.get(name, '已删除')}" for name in data["changed_files"]]
+    if request.get("report_sha256") and not latest:
+        bad("INVALID_REPORT", "未找到可核对的业务验收记录")
+    covered = {r.get("acceptance_id") for r in (latest or {}).get("rows", []) if r["result"] == "passed"}
+    rows = []
+    for row in service.get("cases", []):
+        key = row.get("acceptance_id")
+        if (not nonempty(key) or not nonempty(row.get("id")) or type(row.get("status")) is not int
+                or not 100 <= row["status"] <= 599 or row.get("errors") != []):
+            bad("COVERAGE_MISSING", "服务用例缺少验收编号或实际执行结果")
+        covered.add(key)
+        rows.append(f"- {key} · 服务用例 {row['id']} · HTTP {row['status']} · 断言通过")
+    for row in request.get("business_checks", []):
+        if not all(nonempty(row.get(k)) for k in ("acceptance_id", "expected", "source")):
+            bad("COVERAGE_MISSING", "业务检查须列明验收编号、预期、实测和来源")
+        covered.add(row["acceptance_id"])
+    missing = set(data["acceptance_ids"]) - covered
+    if missing:
+        bad("COVERAGE_MISSING", f"缺少通过证据的验收项 {sorted(missing)}")
+    return rows
+
+
+def cleanup_evidence(project, task, record):
+    if record:
+        path = evidence.location(project, task)
+        try:
             path.unlink()
+        except OSError as exc:
+            bad("CLEANUP_PENDING", f"报告已签发，保留状态供重试清理：{exc}")
+        remove_empty(path.parent)
 
 
 def deliver(project, data, request):
@@ -116,30 +160,42 @@ def deliver(project, data, request):
         bad("UNSAFE_PATH", "交付目录必须是普通目录")
     folder.mkdir(exist_ok=True)
     path = folder / f"{task}.md"
-    with report_guard(folder, task, path), lock(folder, "retention"):
-        latest = evidence.require_latest(project, task, path, data["requirement_revision"], request)
+    with report_guard(folder, task, path):
         if request.get("report_sha256") and not path.is_file():
             bad("INVALID_REPORT", "缺少与摘要对应的验收报告")
         report = request.get("report")
         # 报告已写入但状态删除失败时，只续办同一次交付。
         receipt = f"<!-- delivery {data['delivery_id']} {data['requirement_revision']} {data['generation']} {data['manifest_meta']['current']['sha256']} -->\n"
+        raw = None
         if path.exists() or link(path):
             raw = read_regular(path, "INVALID_REPORT")
             first, _, saved = raw.partition(b"\n")
+            saved_sha = hashlib.sha256(saved).hexdigest()
             retry_markers = {
-                f"<!-- lxl-{version} {task} {hashlib.sha256(saved).hexdigest()} -->".encode()
+                f"<!-- lxl-{version} {task} {saved_sha} -->".encode()
                 for version in REPORT_VERSIONS
             }
             if (data.get("delivery_id") and saved.endswith(receipt.encode()) and
                     first in retry_markers):
-                prune_reports(folder, path)
+                remaining = evidence.load(project, task)
+                if remaining and (remaining.get("sha256") != request.get("report_sha256")
+                                  or remaining.get("pending") or remaining.get("result") != "passed"
+                                  or remaining.get("revision") != data["requirement_revision"]
+                                  or remaining.get("report") != path.relative_to(project).as_posix()):
+                    bad("INVALID_REPORT", "重试清理时验收记录不匹配")
+                cleanup_evidence(project, task, remaining)
                 return str(path)
+        latest = evidence.require_latest(project, task, path, data["requirement_revision"], request)
+        if (latest and latest.get("has_writes")
+                and "db_write" not in allowed_side_effects(data.get("authorization_scope"))):
+            bad("AUTHORIZATION_SCOPE_VIOLATION", "当前任务未授权写入测试数据")
+        if raw is not None:
             header = (f"---\nartifact: test_report\ntask_id: {task}\n"
                       f"requirement_revision: {data['requirement_revision']}\nresult: passed\n")
             if not raw.startswith(header.encode()) or request.get("report_sha256") != hashlib.sha256(raw).hexdigest():
                 bad("INVALID_REPORT",
                     "请核实测试报告的归属、通过结果与摘要（同名报告已存在时须由 http_suite.py 生成且传 report_sha256；否则勿提前手写交付文件，直接传 report）")
-            if not latest and b"verification_run: " in raw.partition(b"\n---\n")[0]:
+            if not latest:
                 bad("INVALID_REPORT", "缺少当前验收记录")
             report = raw.decode("utf-8")
             try:
@@ -151,7 +207,18 @@ def deliver(project, data, request):
         if not isinstance(report, str) or not report.strip():
             bad("INVALID_REPORT", "缺少综合报告（请传非空 report 字符串，或对已生成的 http_suite.py 报告传 report_sha256）")
         rows = [f"- {r['from'] or '授权'} · {r.get('review_mode') or ''} {r['summary']}" for r in data["stage_evidence"]]
-        rows.extend(f"- 业务实测 · {row['actual']}" for row in request.get("business_checks", []))
+        rows.extend(coverage(data, request, latest))
+        for row in data["stage_evidence"]:
+            if row.get("executor"):
+                rows.append(f"- {row['from']} · {row['executor']} · {row['source']}")
+            if row.get("build"):
+                build = row["build"]
+                rows.append("- 构建 · " + (build.get("not_applicable") or f"{build['command']} · 退出码 0 · 0 错误"))
+        for row in request.get("business_checks", []):
+            rows.append(f"- {row.get('acceptance_id', '业务实测')} · {row.get('source', '')} · "
+                        f"预期 {row.get('expected', '')} · 实测 {row['actual']}")
+        if request.get("service_verify", {}).get("data_cleanup") == "verified_zero":
+            rows.append("- 清理命令已核实数据残留为 0")
         body = (report.rstrip() + "\n\n## 交付记录\n\n" + "\n".join(rows)
                 + f"\n- 测试进程 {request['processes']}，已核实端口 {request['ports']}\n").encode()
         body += receipt.encode()
@@ -162,5 +229,5 @@ def deliver(project, data, request):
             os.replace(temp, path)
         finally:
             temp.unlink(missing_ok=True)
-        prune_reports(folder, path)
+        cleanup_evidence(project, task, latest)
     return str(path)

@@ -30,7 +30,7 @@
 - 需要启服时调用 `python <skill>/scripts/service_verify.py run --input -`（可加 `--strict-exit` 让验收失败返回退出码 `1`；`template --mode l1` 查看模板；Windows 无 `python` 3.11+ 时改用 `py -3.11`），内置统一脱敏 + TCP 优先 + 15s HTTP 探活 + 兼容两套用例格式（统一 `path` + `expected.*`，也兼容旧式 `url` / `expect_status` / `assert_*`）+ `finally` 清理/强杀进程树/核实端口释放：
 
 ```json
-{"cmd":["<启动命令>","<入口参数>"],"cwd":"<项目启动目录绝对路径>","ports":[8080],"ready":{"tcp_port":8080,"http_url":"http://127.0.0.1:8080/api/items","http_method":"POST","http_body":{"pageIndex":1,"pageSize":1},"http_timeout":15},"cases":[{"id":"asc","method":"POST","path":"/api/items","body":{"pageIndex":1,"pageSize":10,"sortOrder":1},"expected":{"status":200,"json_equals":{"page.pageIndex":1}},"assert_len":{"data":{"min":1}},"assert_order":{"list":"data","field":"code","expected":["A","B"]}}]}
+{"cmd":["<启动命令>","<入口参数>"],"cwd":"<项目启动目录绝对路径>","ports":[8080],"ready":{"tcp_port":8080,"http_url":"http://127.0.0.1:8080/api/items","http_method":"POST","mode":"read_only","http_body":{"pageIndex":1,"pageSize":1},"http_timeout":15},"cases":[{"id":"asc","mode":"read_only","method":"POST","path":"/api/items","body":{"pageIndex":1,"pageSize":10,"sortOrder":1},"expected":{"status":200,"json_equals":{"page.pageIndex":1}},"assert_len":{"data":{"min":1}},"assert_order":{"list":"data","field":"code","expected":["A","B"]}}]}
 ```
 
 ## 5. 会话交付与画像沉淀

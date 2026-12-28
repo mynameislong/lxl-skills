@@ -64,6 +64,15 @@ def root(value):
     return result
 
 
+def remove_empty(folder):
+    # 仅尝试删除空目录，其他任务的锁、文件和用户资料一律保留。
+    try:
+        if not link(folder):
+            folder.rmdir()
+    except OSError:
+        pass
+
+
 def directory(project: Path, create=False):
     current = project
     for part in (".lxl-skills", "state"):
@@ -85,6 +94,9 @@ def directory(project: Path, create=False):
             try:
                 if not current.resolve(strict=True).is_relative_to(project):
                     bad("UNSAFE_STATE_PATH", "State directory escapes project root")
+            except FileNotFoundError:
+                if part != "state":
+                    raise
             except OSError as exc:
                 bad("UNSAFE_STATE_PATH", str(exc))
     return project / ".lxl-skills" / "state"
@@ -156,7 +168,13 @@ def lock(folder: Path, task):
         import fcntl
         flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
     try:
-        fd = os.open(path, flags, 0o600)
+        try:
+            fd = os.open(path, flags, 0o600)
+        except FileNotFoundError:
+            if folder.name != "state":
+                raise
+            directory(folder.parent.parent, True)
+            fd = os.open(path, flags, 0o600)
     except FileExistsError:
         bad("LOCK_EXISTS", f"Lock exists: {path.name}")
     except OSError as exc:

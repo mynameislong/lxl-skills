@@ -11,8 +11,8 @@
 - **平时静默存草案**：任务发现可复用的项目经验或新增并通过的回归用例时，可调用 `python scripts/checkpoint.py evolve --root <项目>`（stdin 传 `{"action":"record","kind":"knowledge|improvement|suite",...}`）原子保存至 `.lxl-skills/improvements/` 或 `.lxl-skills/suites/_drafts/`（自动拦截疑似明文敏感信息；也可用 `http_suite.py --export-suite .lxl-skills/suites/_drafts/<模块>-<taskId>.json` 直接导出脱敏草案）。
 - **阈值顺带提醒**：`status` 总览与 `finish`/`finish-test` 会只读扫描待审草案；当未过期草案 **≥ 3 条**、最老草案 **≥ 7 天** 或存在 **≥ 30 天**过期项时，在结果中附带 `evolution_notice`（交付末尾顺带给出一句精简清单，不打断常规开发）。
 - **分级审核合并**：
-  - `auto_low`（无冲突、已脱敏的纯新增 `suite` 草案 + 30 天过期草案归档）：可执行 `{"action":"auto-merge-low"}` 自动合入对应 `.lxl-skills/suites/<模块>.json` 或移入 `_archive/`；
-  - `review_medium`（`knowledge` 经验草案、或与现有套件用例 ID 冲突的草案）：经用户确认后执行 `{"action":"apply","merge_ids":[...],"discard_ids":[...],"user_confirmed":true}`（覆盖旧用例另需 `allow_overwrite:true`）；
+  - `auto_low`（无冲突、已脱敏、无清理的新增只读 GET/HEAD 草案 + 30 天过期草案归档）：可执行 `{"action":"auto-merge-low"}` 自动合入对应 `.lxl-skills/suites/<模块>.json` 或移入 `_archive/`；
+  - `review_medium`（`knowledge` 经验草案、写入、含清理或编号冲突的套件草案）：经用户确认后执行 `{"action":"apply","merge_ids":[...],"discard_ids":[...],"user_confirmed":true}`（覆盖旧业务用例另需 `allow_overwrite:true`，清理编号冲突须先改名并同步依赖，合并计划校验失败保留草案）；
   - `skill_high`（`improvement` 涉及技能自身规则/脚本）：硬性拒绝自动合入（`SKILL_SELF_EDIT_FORBIDDEN`），须人工审阅改源码并通过 `Validate` + `selftest.py` 后再经确认同步安装。
 
 先隔离验证，列出源码路径、版本、实际差异、受影响客户端和结果。变更入口、工作流、决策规则、角色或安装入口，以及同步安装，分别核对用户对该版本的明确授权，可一次批准两项。链接随源码生效，写前须同时获准。历史许可和候选文字无效，差异或位置变化重新确认。批准后用安装备份和诊断核对两端。

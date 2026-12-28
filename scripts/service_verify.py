@@ -564,6 +564,7 @@ def _run_case(case: dict, base_url: str | None = None,
 
     entry = {
         "id": cid,
+        "acceptance_id": case.get("acceptance_id", cid),
         "method": method,
         "url": url,
         "status": status,
@@ -621,6 +622,21 @@ def op_run(args):
     tcp_timeout = float(ready.get("tcp_timeout", 30.0))
     http_url = ready.get("http_url")
     http_method = str(ready.get("http_method", "GET"))
+    if http_url and http_method.upper() not in ("GET", "HEAD", "OPTIONS") and not (
+            http_method.upper() == "POST" and ready.get("mode") == "read_only"):
+        bad("INVALID_INPUT", "探活只能使用只读请求，查询 POST 须声明 mode=read_only")
+    writes = spec.get("data_writes", False)
+    if type(writes) is not bool or ((spec.get("setup_cmd") or spec.get("verify_cmd")) and "data_writes" not in spec):
+        bad("INVALID_INPUT", "使用辅助命令须声明 data_writes 布尔值")
+    for case in spec["cases"]:
+        method = str(case.get("method") or "GET").upper()
+        if case.get("mode") == "write_isolated" or (method not in ("GET", "HEAD", "OPTIONS") and
+                not (method == "POST" and case.get("mode") == "read_only")):
+            writes = True
+    cleanup = spec.get("cleanup_cmd")
+    if writes and not ((isinstance(cleanup, list) and cleanup and str(cleanup[0]).strip())
+                       or (isinstance(cleanup, str) and cleanup.strip())):
+        bad("CLEANUP_REQUIRED", "业务写入须配置 cleanup_cmd 并返回实际残留数量")
     http_headers = ready.get("http_headers") or {}
     http_body = ready.get("http_body")
     http_expect = ready.get("http_expect_status", [200])
@@ -633,13 +649,28 @@ def op_run(args):
     log_tail_lines = int(spec.get("log_tail_lines", 30))
 
     http_suite_cfg = spec.get("http_suite")
+    suite_root = None
+    suite_payload = None
     if http_suite_cfg:
         outer_timeout = suite_timeout(http_suite_cfg)
         suite_root = http_suite_cfg.get("root") or cwd
         suite_payload = dict(http_suite_cfg["payload"])
-        suite_payload["suite"] = dict(suite_payload["suite"], _nested_service=True)
+        context = evidence.digest([cmd, cwd, ports, ready, writes, spec.get("env"), spec.get("environment_id"),
+                                   *[spec.get(k) for k in ("setup_cmd", "verify_cmd", "cleanup_cmd",
+                                                          "setup_cwd", "verify_cwd", "cleanup_cwd")]])
+        suite_payload["suite"] = dict(suite_payload["suite"], _nested_service=True, _service_context=context)
         if not suite_root:
             bad("INVALID_INPUT", "http_suite 需要 root 或 cwd")
+
+    bound_task = spec.get("task_id") or (suite_payload["suite"].get("task_id") if suite_payload else None)
+    bound_root = spec.get("root") or suite_root or cwd
+    if bound_task and bound_root:
+        allowed = evidence.task_side_effects(Path(bound_root).resolve(), bound_task)
+        if allowed is not None:
+            if "service_start" not in allowed:
+                bad("AUTHORIZATION_SCOPE_VIOLATION", "当前任务未授权启动服务")
+            if writes and "db_write" not in allowed:
+                bad("AUTHORIZATION_SCOPE_VIOLATION", "当前任务未授权写入测试数据")
 
     # 允许显式收紧整轮预算，默认按原各阶段限额估算，清理始终另计。
     budget = float(spec.get("run_timeout", tcp_timeout + max(1, http_retries) * (http_timeout + retry_interval)
@@ -693,6 +724,8 @@ def op_run(args):
         "http_suite": None,
         "verify_cmd": None,
         "cleanup": None,
+        "data_writes": writes,
+        "data_cleanup": "pending" if writes else "none",
         "ports_released": False,
         "ports_final": [],
         "failures": [],
@@ -868,6 +901,17 @@ def op_run(args):
                                         timeout=float(spec.get("cleanup_timeout", 60.0)),
                                         redact_secrets=redact_secrets)
                     result["cleanup"] = cres
+                    if writes and cres["ok"]:
+                        last = cres["stdout"].strip().splitlines()
+                        try:
+                            counts = json.loads(last[-1]) if last else {}
+                        except json.JSONDecodeError:
+                            counts = None
+                        if not isinstance(counts, dict) or not json_equal(counts.get("remaining"), 0):
+                            result["failures"].append("未取得实测零残留证据")
+                        else:
+                            result["data_cleanup"] = "verified_zero"
+                            cres["remaining"] = 0
                     if not cres["ok"]:
                         result["failures"].append(f"cleanup_cmd 失败，exit_code={cres['exit_code']}")
                 except Exception as exc:
@@ -972,17 +1016,6 @@ def op_template(args):
                                     "path": "/api/health",
                                     "expected": {"status": 200, "text_contains": ["ok"]},
                                 },
-                                {
-                                    "id": "c2",
-                                    "acceptance_id": "AC-02",
-                                    "name": "示例 JSON 写用例",
-                                    "mode": "write_isolated",
-                                    "method": "POST",
-                                    "path": "/api/items",
-                                    "headers": {"Content-Type": "application/json"},
-                                    "body": {"code": "TEST_DEMO_01"},
-                                    "expected": {"status": 200, "json_equals": {"ok": True}},
-                                },
                             ],
                         }
                     },
@@ -1001,12 +1034,14 @@ def op_template(args):
                 "tcp_port": 8080,
                 "http_url": "http://127.0.0.1:8080/api/items",
                 "http_method": "POST",
+                "mode": "read_only",
                 "http_body": {"pageIndex": 1, "pageSize": 1},
                 "http_timeout": 15,
             },
             "cases": [
                 {
                     "id": "sort_asc",
+                    "mode": "read_only",
                     "method": "POST",
                     "path": "/api/items",
                     "body": {"pageIndex": 1, "pageSize": 10, "sortOrder": 1},

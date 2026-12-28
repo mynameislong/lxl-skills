@@ -40,6 +40,16 @@ def write(path, text):
     path.write_text(text, encoding="utf-8")
 
 
+def file_implementation(summary):
+    return dict(summary=summary, result="passed", build=dict(not_applicable="测试夹具为独立文本文件，无构建工程"))
+
+
+def finish_artifact(root, task, generation):
+    return checkpoint(root, "finish", task, dict(expected_generation=generation, report="已核对文件",
+        cleanup="passed", processes="none", ports=[], evidence=dict(verifying=dict(result="passed",
+        review_mode="independent", executor="checker", source="fixture comparison", summary="核对输出"))))
+
+
 def init_task(root, task, files, route="L2"):
     state = {
         "task_id": task,
@@ -55,6 +65,8 @@ def init_task(root, task, files, route="L2"):
         "retry_counts": {},
         "next_action": "requirement review",
     }
+    if route == "L2":
+        state["verification_goal"] = "artifact"
     response = checkpoint(root, "init", payload={"state": state, "body": "# task\n"})
     assert response["result"]["kind"] == "v3"
     state_file = root / ".lxl-skills" / "state" / f"{task}.md"
@@ -82,6 +94,11 @@ def transition(root, task, expected, target, result, basis=None, changes=None,
         },
         "changes": changes or {},
     }
+    if current.get("verification_goal") == "artifact" and result == "passed":
+        if current["status"] == "implementing":
+            payload["evidence"].update(file_implementation("文件已写入"))
+        if current["status"] in ("reviewing", "test_reviewing"):
+            payload["evidence"].update(quality="passed", executor="reader", source="fixture diff")
     assert current["generation"] == expected
     response = checkpoint(root, "transition", task, payload, expect_ok=expect_ok)
     if expect_ok:
@@ -123,7 +140,9 @@ def test_non_git_flow_with_authorization_guard():
         transition(project, "guard", 2, "reviewing", "passed",
                    basis=["src/service.cs"], changes={"test_code_changed": False})
         transition(project, "guard", 3, "verifying", "passed", basis=["src/service.cs"])
-        completed = transition(project, "guard", 4, "completed", "passed")
+        denied = transition(project, "guard", 4, "completed", "passed", expect_ok=False)
+        assert denied["error"]["code"] == "INVALID_TRANSITION"
+        completed = finish_artifact(project, "guard", 4)
         assert completed["result"]["status"] == "completed"
 
 
@@ -139,7 +158,7 @@ def test_l2_test_branch():
         transition(project, "testbranch", 4, "test_reviewing", "passed")
         transition(project, "testbranch", 5, "verifying", "passed",
                    basis=["tests/service.test.cs"])
-        transition(project, "testbranch", 6, "completed", "passed")
+        finish_artifact(project, "testbranch", 6)
 
 
 def test_non_git_change_detection():
@@ -528,9 +547,13 @@ def test_curl_suite_and_report():
             self.end_headers()
             self.wfile.write(body)
 
+        wrong_echo = False
+
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length)
+            if self.wrong_echo and json.loads(body).get("value") == 0:
+                body = b'{"value":-1}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -579,8 +602,8 @@ def test_curl_suite_and_report():
                         {
                             "id": "API-02",
                             "acceptance_id": "AC-02",
-                            "name": "隔离写入回显",
-                            "mode": "write_isolated",
+                            "name": "无持久化回显",
+                            "mode": "read_only",
                             "method": "POST",
                             "path": "/echo",
                             "headers": {"Content-Type": "application/json"},
@@ -648,7 +671,8 @@ def test_curl_suite_and_report():
             # HTTP 200 但回显值错误时必须失败，重跑其他项不得把失败抹掉。
             for index, value, failures in ((0, -1, 1), (1, 1, 1), (0, 0, 0)):
                 suite["report_sha256"] = totals["report_sha256"]
-                suite["cases"] = [dict(batch[index], body={"value": value})]
+                Handler.wrong_echo = value == -1
+                suite["cases"] = [batch[index]]
                 run = subprocess.run([sys.executable, "-B", str(HTTP_SCRIPT), "--root", str(project),
                                       "--input", "-", "--details"], input=json.dumps(payload).encode(), capture_output=True)
                 response = json.loads(run.stdout)
@@ -661,6 +685,16 @@ def test_curl_suite_and_report():
                 assert {p.name for p in report.parent.rglob("*")} == {"http-selftest-测试结果.md", "echo-10.md"} | ({"echo-100.md"} if size == 100 else set())
             print("PASS incremental reruns: 99/1, 99/1, 100/0")
             import http_suite as http
+            from lxl_checkpoint import evidence
+            suite["report_sha256"] = totals["report_sha256"]
+            for change in (dict(body={"value": 99}), dict(headers={"Content-Type": "application/json", "X-Round": "2"})):
+                try:
+                    http.execute(project, {"suite": dict(suite, cases=[dict(batch[0], **change)])})
+                except http.SuiteError as exc:
+                    assert exc.code == "PLAN_CHANGED", exc
+                else:
+                    raise AssertionError("不应复用变化前的请求证据")
+            assert all(row["acceptance_id"] for row in evidence.load(project, suite["task_id"])["rows"])
             suite.pop("incremental")
             suite.pop("report_sha256")
             suite.pop("allow_large_suite", None)
@@ -732,6 +766,18 @@ def test_curl_suite_and_report():
                 assert exc.code == "INVALID_SUITE" and "again" in str(exc)
             else:
                 raise AssertionError("漏跑依赖用例")
+            config = project / suite["config_source"]
+            original_config = config.read_bytes()
+            for change in (dict(cases=[dict(suite["cases"][0], mode="dependent"), dict(query, id="again", depends_on=["read"])]),
+                           dict(environment_id="other"), {}):
+                if not change:
+                    config.write_bytes(original_config + b" ")
+                try:
+                    http.execute(project, {"suite": dict(suite, **change)})
+                except http.SuiteError as exc:
+                    assert exc.code == ("PLAN_CHANGED" if "cases" in change else "INVALID_REPORT"), exc
+                else:
+                    raise AssertionError("模式、环境或配置更改后不可复用旧证据")
             # 此处服务归测试夹具管理，先关闭再验证独立交付。
             server.shutdown()
             server.server_close()
@@ -739,10 +785,22 @@ def test_curl_suite_and_report():
             assert not thread.is_alive()
             finish = dict(cleanup="passed", processes="exited", ports=[server.server_port],
                           report_sha256=batch_result["report_sha256"])
+            assert checkpoint(project, "finish-test", "standalone", finish, False)["error"]["code"] == "INVALID_REPORT"
+            assert evidence.load(project, "standalone")
+            config.write_bytes(original_config)
+            other = evidence.location(project, "echo-100")
+            before = other.read_bytes()
+            retained = [project / ".lxl-skills" / name for name in
+                        ("profile.json", "knowledge.md", "improvements/next.md", "suites/fixture.json")]
+            for item in retained:
+                write(item, "{}")
             for _ in range(2):
                 assert checkpoint(project, "finish-test", "standalone", finish)["result"]["status"] == "completed"
             text = (project / suite["report"]).read_text(encoding="utf8")
             assert text.count("## 交付记录") == 1 and text.count("<details>") == 2
+            assert evidence.load(project, "standalone") is None and other.read_bytes() == before
+            assert all(item.read_bytes() == b"{}" for item in retained)
+            assert not (project / ".lxl-skills/state").exists()
     finally:
         server.shutdown()
         server.server_close()
@@ -824,7 +882,7 @@ def test_http_malformed_structures():
 
 
 def test_shadow_detection_compatibility():
-    """真实 Git 忽略项和受控源码只进入诊断，不影响旧清单和状态字节。"""
+    """显式授权的忽略项和 Git 已跟踪的构建目录源码都参与判定。"""
     with tempfile.TemporaryDirectory() as temp:
         project = Path(temp).resolve()
         run_git(project, "init", "-q")
@@ -837,7 +895,7 @@ def test_shadow_detection_compatibility():
                      scan_root=".", baseline_type="git", requirement_revision=1,
                      planned_files=["private/settings.json", "private/new.json"],
                      test_code_changed="unknown",
-                     authorization_scope={"files": ["private/settings.json", "private/new.json", "src/*"]},
+                     authorization_scope={"files": ["private/settings.json", "private/new.json", "src/main.py"]},
                      authorization_text="核对开发配置和构建规则", retry_counts={})
         checkpoint(project, "init", payload={"state": state})
         path = project / ".lxl-skills/state/shadow.md"
@@ -848,20 +906,15 @@ def test_shadow_detection_compatibility():
         detailed = checkpoint(project, "check", "shadow", extra=["--diagnostics"])["result"]
         diagnostics = detailed.pop("diagnostics")
         assert detailed == normal, (normal, detailed)
-        assert normal["changed_since_checkpoint"] == []
-        assert normal["manifest_matches_checkpoint"] is True
-        shadow = diagnostics["shadow_detection"]
-        assert shadow["mode"] == "shadow" and shadow["affects_decision"] is False
-        observations = {row["path"]: row["observation"] for row in shadow["paths"]}
-        assert observations == {"private/new.json": "missing_without_baseline",
-                                "private/settings.json": "present_without_baseline",
-                                "src/build/rules.py": "present_without_baseline"}, observations
+        assert normal["changed_since_checkpoint"] == ["private/settings.json", "src/build/rules.py"]
+        assert normal["authorization_violations"] == ["src/build/rules.py"]
+        assert not normal["manifest_matches_checkpoint"]
+        assert {x["path"] for x in diagnostics["shadow_detection"]["paths"]} == {"private/new.json"}
         assert all(value >= 0 for value in diagnostics["timing_ms"].values())
         assert path.read_bytes() == before
         (project / "private/settings.json").unlink()
         deleted = checkpoint(project, "check", "shadow", extra=["--diagnostics"])["result"]
-        rows = deleted["diagnostics"]["shadow_detection"]["paths"]
-        assert next(row for row in rows if row["path"] == "private/settings.json")["observation"] == "missing_without_baseline"
+        assert "private/settings.json" in deleted["changed_since_checkpoint"]
         assert path.read_bytes() == before
 
 
@@ -899,7 +952,7 @@ def test_review_risk():
     with tempfile.TemporaryDirectory() as temp:
         project = Path(temp).resolve()
         for task in ("normal", "high", "unspecified"):
-            state = dict(task_id=task, route="L2", authorization_scope={"files": ["label.txt"]},
+            state = dict(task_id=task, route="L2", verification_goal="artifact", authorization_scope={"files": ["label.txt"]},
                          authorization_text="调整标题")
             if task != "unspecified":
                 state["review_risk"] = task
@@ -910,11 +963,13 @@ def test_review_risk():
             review = dict(result="passed", summary="核对标题", basis=["label.txt"],
                           quality="passed", review_mode="self")
             request = dict(expected_generation=start["generation"], test_code_changed=False,
-                           evidence=dict(implementing="更新标题", reviewing=review))
+                           evidence=dict(implementing=file_implementation("更新标题"), reviewing=review))
             if task != "normal":
                 rejected = checkpoint(project, "review", task, request, expect_ok=False)
                 assert rejected["error"]["code"] == "INVALID_EVIDENCE"
-                review["review_mode"] = "independent"
+                review.update(review_mode="independent")
+                assert checkpoint(project, "review", task, request, False)["error"]["code"] == "INVALID_EVIDENCE"
+                review.update(executor="reader", source="title diff")
             result = checkpoint(project, "review", task, request)["result"]
             assert result["status"] == "verifying"
             assert (project / "label.txt").read_text(encoding="utf8") == task
@@ -927,7 +982,9 @@ def test_review_risk():
             if task != "normal":
                 rejected = checkpoint(project, "finish", task, finish, expect_ok=False)
                 assert rejected["error"]["code"] == "INVALID_EVIDENCE"
-                verify["review_mode"] = "independent"
+                verify.update(review_mode="independent", executor="reader", source="title comparison")
+                assert checkpoint(project, "finish", task, finish, False)["error"]["code"] == "INVALID_EVIDENCE"
+                verify["executor"] = "checker"
             assert checkpoint(project, "finish", task, finish)["result"]["status"] == "completed"
 
 
@@ -935,13 +992,13 @@ def test_resume_and_escalate():
     with tempfile.TemporaryDirectory() as temp:
         project = Path(temp).resolve()
         task = "resume-review"
-        state = dict(task_id=task, route="L2", review_risk="normal",
+        state = dict(task_id=task, route="L2", verification_goal="artifact", review_risk="normal",
                      authorization_scope={"files": ["label.txt"]}, authorization_text="更新标题")
         result = checkpoint(project, "start", payload=dict(state=state, evidence=dict(
             authorized="授权标题", requirement_reviewing="范围明确")))["result"]
         write(project / "label.txt", "首页")
         result = checkpoint(project, "review", task, dict(expected_generation=result["generation"],
-            test_code_changed=False, evidence=dict(implementing="更新标题", reviewing=dict(
+            test_code_changed=False, evidence=dict(implementing=file_implementation("更新标题"), reviewing=dict(
                 result="blocked", summary="等待确认关联页面"))))["result"]
         assert result["status"] == "blocked"
         result = checkpoint(project, "transition", task, dict(expected_generation=result["generation"],
@@ -957,9 +1014,9 @@ def test_resume_and_escalate():
         saved = (project / ".lxl-skills/state/resume-review.md").read_text(encoding="utf8")
         assert json.loads(saved.split("---")[1])["retry_counts"] == {}
         request = dict(expected_generation=result["generation"], test_code_changed=False,
-                       evidence=dict(implementing="重新核对", reviewing=review))
+                       evidence=dict(implementing=file_implementation("重新核对"), reviewing=review))
         assert checkpoint(project, "review", task, request, False)["error"]["code"] == "INVALID_EVIDENCE"
-        review["review_mode"] = "independent"
+        review.update(review_mode="independent", executor="reader", source="title diff")
         result = checkpoint(project, "review", task, request)["result"]
         assert result["status"] == "verifying" and result["code_review"] == "independent"
 
@@ -996,7 +1053,7 @@ def test_changed_verification():
     with tempfile.TemporaryDirectory() as temp:
         project = Path(temp).resolve()
         task = "title-change"
-        state = dict(task_id=task, route="L2", review_risk="normal",
+        state = dict(task_id=task, route="L2", verification_goal="artifact", review_risk="normal",
                      authorization_scope={"files": ["label.txt"]}, authorization_text="调整标题")
         result = checkpoint(project, "start", payload=dict(state=state, evidence=dict(
             authorized="已授权", requirement_reviewing="仅修改标题")))["result"]
@@ -1014,7 +1071,7 @@ def test_changed_verification():
         review = dict(result="passed", quality="passed", basis=["label.txt"], review_mode="self", summary="核对标题")
         write(project / "label.txt", "首页")
         for action in ("repair_required", "blocked", "cancelled"):
-            step("review", "verifying", test_code_changed=False, evidence=dict(implementing="更新标题", reviewing=review))
+            step("review", "verifying", test_code_changed=False, evidence=dict(implementing=file_implementation("更新标题"), reviewing=review))
             write(project / "label.txt", "首页-" + action)
             step("finish", "STALE_STAGE_EVIDENCE", evidence=dict(verifying=dict(
                 result="passed", review_mode="automated", summary="沿用原验收")))
@@ -1044,7 +1101,7 @@ def test_reauthorization():
     with tempfile.TemporaryDirectory() as temp:
         project = Path(temp).resolve()
         task = "title-change"
-        state = dict(task_id=task, route="L2", review_risk="normal",
+        state = dict(task_id=task, route="L2", verification_goal="artifact", review_risk="normal",
                      authorization_scope={"files": ["label.txt"]}, authorization_text="调整标题")
         result = checkpoint(project, "start", payload=dict(state=state, evidence=dict(
             authorized="已授权", requirement_reviewing="仅修改标题")))["result"]
@@ -1057,7 +1114,7 @@ def test_reauthorization():
         extra.unlink()
         review = dict(result="passed", quality="passed", basis=["label.txt"], review_mode="self", summary="复核标题")
         result = checkpoint(project, "review", task, dict(expected_generation=2, test_code_changed=False,
-                            evidence=dict(implementing="更新标题", reviewing=review)))["result"]
+                            evidence=dict(implementing=file_implementation("更新标题"), reviewing=review)))["result"]
         assert result["status"] == "verifying"
         waiting = transition(project, task, 4, "awaiting_confirmation", "needs_confirmation")["result"]
         assert waiting["pending_renewal"] and waiting["test_code_changed"] == "unknown"
@@ -1086,7 +1143,7 @@ def test_reauthorization():
         transition(project, task, 6, "implementing", "passed")
         write(extra, "首页")
         request = dict(expected_generation=7, test_code_changed=False,
-                       evidence=dict(implementing="同步标题", reviewing=review))
+                       evidence=dict(implementing=file_implementation("同步标题"), reviewing=review))
         rejected = checkpoint(project, "review", task, request, expect_ok=False)
         assert rejected["error"]["code"] == "INCOMPLETE_REVIEW_SCOPE"
         review["basis"].append("other.txt")
@@ -1176,9 +1233,9 @@ def test_compact_flow():
         write(reports / "manual.md", "用户资料")
         write(project / "label.txt", "首页")
         passed = {"result": "passed", "summary": "核对页面标题"}
-        review = dict(passed, quality="passed", basis=["label.txt"], review_mode="independent")
-        evidence = dict(authorized=passed, requirement_reviewing=passed, implementing=passed,
-                        reviewing=review, verifying=dict(passed, review_mode="independent"))
+        review = dict(passed, quality="passed", basis=["label.txt"], review_mode="independent", executor="reader", source="diff")
+        evidence = dict(authorized=passed, requirement_reviewing=passed, implementing=file_implementation("更新标题"),
+                        reviewing=review, verifying=dict(passed, review_mode="independent", executor="checker", source="comparison"))
         request = dict(evidence=evidence, test_code_changed=False, cleanup="passed",
                        processes="none", ports=[], report="标题与预期一致")
 
@@ -1196,7 +1253,7 @@ def test_compact_flow():
                     task = f"{route}-{index:03}"
                     args.task_id = task
                     args.operation = "start"
-                    request["state"] = dict(task_id=task, route=route, status="authorized",
+                    request["state"] = dict(task_id=task, route=route, status="authorized", verification_goal="artifact",
                         test_code_changed="unknown", requirement_revision=1,
                         authorization_scope={"files": ["label.txt"]}, authorization_text="调整标题")
                     request["expected_generation"] = cp.op_init(args)["generation"]
@@ -1232,7 +1289,7 @@ def test_compact_flow():
                                 request.update(ports=[listener.getsockname()[1]], processes="exited")
                                 reject("CLEANUP_PENDING")
                     if route == "L2" and index == 2:
-                        with patch.object(cp.delivery, "prune_reports", side_effect=PermissionError):
+                        with patch.object(cp.delivery, "cleanup_evidence", side_effect=PermissionError):
                             try:
                                 cp.op_transition(args)
                             except PermissionError:
@@ -1247,7 +1304,7 @@ def test_compact_flow():
                     assert not list((folder / "state").iterdir())
                 if route == "L1":
                     assert list(reports.iterdir()) == [reports / "manual.md"]
-        assert {p.stem for p in reports.iterdir()} == {"manual", *(f"L2-{i:03}" for i in range(90, 100))}
+        assert {p.stem for p in reports.iterdir()} == {"manual", *(f"L2-{i:03}" for i in range(100))}
         assert (reports / "manual.md").read_text(encoding="utf8") == "用户资料"
         latest = (reports / "L2-099.md").read_text(encoding="utf8").splitlines()[0]
         assert latest.startswith(f"<!-- lxl-{cp.REPORT_VERSION} "), latest
@@ -1370,7 +1427,7 @@ def test_http_extract_and_cleanup():
         def do_GET(self):
             if self.path.startswith("/items/"):
                 # 故意返回错误业务字段，制造中途断言失败
-                self._send(200, {"ok": True, "status": "unexpected"})
+                self._send(200, {"ok": True, "status": "unexpected", "remaining": len(created_items)})
             else:
                 self._send(404, {"ok": False})
 
@@ -1428,6 +1485,7 @@ def test_http_extract_and_cleanup():
                             "id": "clean_item", "acceptance_id": "CL-1", "name": "删除测试单",
                             "method": "DELETE", "path": "/items/{{create.id}}", "mode": "write_isolated",
                             "run_if_passed": ["login", "create"],
+                            "cleanup_contract": {"verify_path":"/items/{id}", "count_path":"remaining"},
                             "headers": {"Authorization": "Bearer {{login.token}}"},
                             "expected": {"status": 200, "json_equals": {"ok": True}},
                         },
@@ -1468,6 +1526,7 @@ def test_http_extract_and_cleanup():
                             "id": "clean_bad", "acceptance_id": "CL-1", "name": "不应触发清理",
                             "method": "DELETE", "path": "/items/{{create_bad.id}}", "mode": "write_isolated",
                             "run_if_passed": ["create_bad"],
+                            "cleanup_contract": {"verify_path":"/items/{id}", "count_path":"remaining"},
                             "expected": {"status": 200, "json_equals": {"ok": True}},
                         },
                     ],
@@ -1479,7 +1538,7 @@ def test_http_extract_and_cleanup():
             )
             out_b = json.loads(res_b.stdout.decode("utf-8"))
             assert out_b["ok"] is True and out_b["result"]["cleanup"]["skipped"] == 1
-            assert deleted_items == []
+            assert deleted_items == [] and out_b["result"]["cleanup_pending"]
     finally:
         server.shutdown()
         server.server_close()
@@ -1816,7 +1875,7 @@ HTTPServer(('127.0.0.1',int(sys.argv[1])),H).serve_forever()
 """)
         ping = dict(id="ping", path="/ping", expected={"status": 200, "json_equals": {"ok": True}})
         spec = dict(cmd=[sys.executable, "-B", str(script), str(port)], cwd=temp, ports=[port],
-                    verify_cmd=[sys.executable, "-c", "import time; time.sleep(.2)"], cases=[ping])
+                    data_writes=False, verify_cmd=[sys.executable, "-c", "import time; time.sleep(.2)"], cases=[ping])
         for extra in (dict(expected={"json_equals": {"ok": True}}), dict(expected={"status": 200}),
                       dict(assert_text_contains=["NEVER-HERE"]), dict(assert_json={"ok": 1}), dict(expect_status=404)):
             err = service_verify(["run", "--input", "-"], dict(spec, cases=[dict(ping, **extra)]), False)
@@ -1897,6 +1956,7 @@ def test_service_verify_run_and_ports():
                 "http_timeout": 10,
                 "http_retries": 3,
             },
+            "data_writes": False,
             "setup_cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('created')"],
             "cases": [
                 {
@@ -1907,7 +1967,7 @@ def test_service_verify_run_and_ports():
                     "assert_json": {"ok": True},
                 },
                 {
-                    "id": "post_sort",
+                    "id": "post_sort", "mode": "read_only",
                     "method": "POST",
                     "url": f"http://127.0.0.1:{port}/api/query",
                     "body": {"SortType": 1},
@@ -1918,6 +1978,9 @@ def test_service_verify_run_and_ports():
             ],
             "cleanup_cmd": [sys.executable, "-c", f"import pathlib; pathlib.Path({str(marker)!r}).unlink(missing_ok=True)"],
         }
+        unsafe = dict(spec, cases=[dict(spec["cases"][1], mode="write_isolated")], cleanup_cmd=None)
+        assert service_verify(["run", "--input", "-"], unsafe, False)["error"]["code"] == "CLEANUP_REQUIRED"
+        assert not marker.exists()
         run_res = service_verify(["run", "--input", "-"], payload=spec)["result"]
         assert run_res["passed"] is True, run_res
         assert run_res["process"]["exited"] is True
@@ -1925,6 +1988,18 @@ def test_service_verify_run_and_ports():
         assert not marker.exists()
         assert run_res["cases"][1]["selected"] == {"sortType": 1}
 
+        for remaining in (1, 0):
+            cleanup = list(spec["cleanup_cmd"])
+            cleanup[-1] += f"; print('{{\"remaining\":{remaining}}}')"
+            result = service_verify(["run", "--input", "-"], dict(spec, data_writes=True, cleanup_cmd=cleanup))["result"]
+            assert result["passed"] == (remaining == 0) and result["ports_released"] and not marker.exists(), result
+            assert result["data_cleanup"] == ("pending" if remaining else "verified_zero")
+        plain = list(spec["cleanup_cmd"])
+        plain[-1] += "; print('cleaned')"
+        non_json = service_verify(["run", "--input", "-"], dict(spec, data_writes=True, cleanup_cmd=plain))["result"]
+        assert not non_json["passed"] and non_json["data_cleanup"] == "pending", non_json
+        assert non_json["cleanup"]["ok"] and non_json["cleanup"]["exit_code"] == 0 and "cleaned" in non_json["cleanup"]["stdout"]
+        assert "未取得实测零残留证据" in non_json["failures"]
         timeout_spec = dict(spec, verify_timeout=.2,
                             verify_cmd=[sys.executable, "-c", "import time;time.sleep(3)"])
         timed = service_verify(["run", "--input", "-"], payload=timeout_spec)["result"]
@@ -2052,6 +2127,7 @@ HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
                 }],
             }
             marker = project / "running.txt"
+            spec["data_writes"] = False
             spec["setup_cmd"] = [sys.executable, "-c", "from pathlib import Path; Path('running.txt').touch()"]
             spec["cleanup_cmd"] = [sys.executable, "-c", "from pathlib import Path; Path('running.txt').unlink()"]
             payload = suite_payload(project)
@@ -2189,15 +2265,15 @@ def test_service_verify_assertions_template_and_bridge():
         srv = project / "mini_bridge.py"
         srv.write_text(server_code, encoding="utf-8")
 
-        # 1) 启动 L2 normal 任务（同时测试 #4 省略 evidence 与 planned_files 自动补齐）
+        # 1) 启动 L2 normal 任务（声明必验项，自动补齐 planned_files）
         start_res = checkpoint(project, "start", payload={
             "state": {
                 "task_id": "bridge-l2",
-                "route": "L2",
+                "route": "L2", "verification_goal": "business", "acceptance_ids": ["AC-01", "order_check"],
                 "review_risk": "normal",
                 "authorization_scope": {"files": ["a.txt"]},
                 "authorization_text": "验证 service_verify 与 http_suite 桥接及 finish 透传",
-            }
+            }, "evidence": {"requirement_reviewing": "核对列表与排序"}
         })["result"]
         assert start_res["generation"] == 2
         write(project / "a.txt", "v2")
@@ -2205,7 +2281,7 @@ def test_service_verify_assertions_template_and_bridge():
             "expected_generation": start_res["generation"],
             "test_code_changed": False,
             "evidence": {
-                "implementing": "已修改 a.txt",
+                "implementing": file_implementation("已修改 a.txt"),
                 "reviewing": {"result": "passed", "quality": "passed", "review_mode": "self",
                               "basis": ["a.txt"], "summary": "自检通过"},
             },
@@ -2268,6 +2344,8 @@ def test_service_verify_assertions_template_and_bridge():
             "service_verify": run_res,
         })["result"]
         assert fin_res["status"] == "completed"
+        assert not (project / ".lxl-skills/evidence").exists()
+        assert not (project / ".lxl-skills/state").exists()
         assert Path(fin_res["report"]).resolve() == (project / ".lxl-skills/deliveries/bridge-l2.md").resolve()
 
         # 4) 验证 assert_order 失败分支被准确捕获
@@ -2335,6 +2413,7 @@ def test_service_verify_encoding_and_python_env():
             "cmd": [sys.executable, "-B", str(srv), str(port)],
             "cwd": str(tmp),
             "ports": [port],
+            "data_writes": False,
             "setup_cmd": [
                 "python", "-c",
                 "import sys; sys.stdout.buffer.write(b'\\xb3\\xc9\\xb9\\xa6\\xff|' + sys.executable.encode('utf-8'))",
@@ -2415,6 +2494,7 @@ def test_service_verify_redact_strict_exit_and_unified_schema():
             "ports": [port],
             "redact": ["manual_secret_xyz"],
             "ready": {"tcp_port": port, "http_url": f"http://127.0.0.1:{port}/health", "http_timeout": 10},
+            "data_writes": False,
             "setup_cmd": [sys.executable, "-c", "print('Host=127.0.0.1;Password=aux_pwd_123;val=manual_secret_xyz')"],
             "cases": [
                 {
@@ -2493,6 +2573,7 @@ def test_http_suite_config_noproxy_extracted_cleanup_and_incremental_cleanup():
     remaining = set()
     entered, release = threading.Event(), threading.Event()
     allow_delete = True
+    pretend_deleted = False
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -2527,7 +2608,8 @@ def test_http_suite_config_noproxy_extracted_cleanup_and_incremental_cleanup():
             item_id = self.path.split("/")[-1]
             if not allow_delete:
                 return self._send(500, {"ok": False})
-            remaining.discard(item_id)
+            if not pretend_deleted:
+                remaining.discard(item_id)
             deleted.append(item_id)
             self._send(200, {"ok": True, "deleted": item_id})
 
@@ -2564,11 +2646,19 @@ def test_http_suite_config_noproxy_extracted_cleanup_and_incremental_cleanup():
                             "id": "clean_ext", "acceptance_id": "CL-1", "name": "按提取ID清理",
                             "method": "DELETE", "path": "/items/{{create_partial.id}}", "mode": "write_isolated",
                             "run_if_extracted": ["create_partial.id"],
+                            "cleanup_contract": {"verify_path":"/items?name={id}", "count_path":"remaining"},
                             "expected": {"status": 200, "json_equals": {"ok": True}},
                         }
                     ],
                 }
             }
+            for cleanup in ([], [dict(suite["suite"]["cleanup"][0], path="/items/fixed-id")]):
+                try:
+                    http.execute(project, {"suite": dict(suite["suite"], cleanup=cleanup)})
+                except http.SuiteError as exc:
+                    assert exc.code == "CLEANUP_REQUIRED" and not remaining, exc
+                else:
+                    raise AssertionError("缺少归属或回查时不能执行写入")
             r1 = http.execute(project, suite, details=True)
             assert r1["result"] == "failed"
             assert r1["cleanup"] == {"passed": 1, "failed": 0, "skipped": 0}
@@ -2662,6 +2752,15 @@ def test_http_suite_config_noproxy_extracted_cleanup_and_incremental_cleanup():
             assert dirty["cleanup"]["failed"] == 1 and dirty["cleanup_pending"] == [pending]
             allow_delete = True
             cleanup = dict(suite["suite"]["cleanup"][0], path="/items/ext-77", run_if_extracted=[])
+            cleanup.pop("cleanup_contract")
+            cleanup["retry_cleanup"] = pending
+            try:
+                http.execute(project, {"suite": dict(inc, report_sha256=dirty["report_sha256"],
+                                                     cleanup=[dict(cleanup, path="/items/ext-78")])})
+            except http.SuiteError as exc:
+                assert exc.code == "INVALID_CASE" and remaining == {"ext-77"}
+            else:
+                raise AssertionError("重试删除不能更换原对象")
             inc.update(cleanup=[cleanup], report_sha256=dirty["report_sha256"])
             removed = http.execute(project, inc_suite)
             assert not remaining and removed["cleanup"]["passed"] == 1 and removed["result"] == "failed"
@@ -2673,6 +2772,11 @@ def test_http_suite_config_noproxy_extracted_cleanup_and_incremental_cleanup():
             assert clean["result"] == "passed" and not clean.get("cleanup_pending")
             finish["report_sha256"] = clean["report_sha256"]
             assert checkpoint(project, "finish-test", "retry-clean", finish)["result"]["status"] == "completed"
+            pretend_deleted = True
+            fake = dict(base, task_id="residual", report=".lxl-skills/deliveries/residual.md")
+            dirty = http.execute(project, {"suite": fake})
+            assert dirty["cleanup_pending"] and dirty["cleanup"]["failed"] == 1 and remaining == {"ext-77"}
+            remaining.clear()
     finally:
         server.shutdown()
         server.server_close()
@@ -2809,9 +2913,9 @@ def test_l1_handoff_review_scope():
         files = {"a.cs": dict(before=sha("原版"), after=sha("已编辑")),
                  "new.cs": dict(before=None, after=sha("新增")),
                  "old.cs": dict(before=sha("已删除"), after=None)}
-        state = dict(task_id="promote", route="L2", review_risk="normal", authorization_text="确认升级",
+        state = dict(task_id="promote", route="L2", verification_goal="artifact", review_risk="normal", authorization_text="确认升级",
                      authorization_scope=dict(files=["a.cs"]))
-        payload = dict(state=state, l1_handoff=dict(head=None, files=files))
+        payload = dict(state=state, evidence=dict(requirement_reviewing="核对移交范围"), l1_handoff=dict(head=None, files=files))
         denied = checkpoint(root, "start", payload=payload, expect_ok=False)
         assert denied["error"]["code"] == "AUTHORIZATION_SCOPE_VIOLATION", denied
         state["authorization_scope"]["files"] = list(files) + ["b.cs"]
@@ -2824,7 +2928,7 @@ def test_l1_handoff_review_scope():
         write(root / "b.cs", "后续修改")
         row = dict(result="passed", quality="passed", review_mode="self", basis=["b.cs"], summary="审查")
         review = dict(expected_generation=start["generation"], test_code_changed=False,
-                      evidence=dict(implementing="实现", reviewing=row))
+                      evidence=dict(implementing=file_implementation("实现"), reviewing=row))
         missing = checkpoint(root, "review", "promote", review, expect_ok=False)
         assert missing["error"]["code"] == "INCOMPLETE_REVIEW_SCOPE", missing
         row["basis"].extend(files)
@@ -2872,6 +2976,10 @@ def test_service_evidence_coverage():
         else:
             raise AssertionError("错误接受验收结果")
     reject(service, "COVERAGE_MISSING")
+    reject(dict(service, ports_final=[]), "CLEANUP_PENDING")
+    reject(dict(service, data_writes=True, data_cleanup="pending"), "CLEANUP_PENDING")
+    reject(dict(service, data_writes=True, data_cleanup="verified_zero", cleanup=dict(ok=True, exit_code=0, remaining=False)),
+           "CLEANUP_PENDING")
     assert delivery.reconcile(dict(service_verify=service), "probe")["cleanup"] == "passed"
     assert delivery.reconcile(dict(service_verify=dict(service, verify_cmd=dict(ok=True, exit_code=0))),
                               "business")["processes"] == "exited"
@@ -2886,24 +2994,168 @@ def test_service_evidence_coverage():
 def test_business_finish_requires_results():
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp).resolve()
-        state = dict(task_id="business", route="L2", verification_goal="business", review_risk="normal",
+        state = dict(task_id="business", route="L2", verification_goal="business", acceptance_ids=["AC1"], review_risk="normal",
                      authorization_text="确认", authorization_scope=dict(files=["a.cs"]))
-        checkpoint(root, "start", payload=dict(state=state))
+        assert checkpoint(root, "start", payload=dict(state=state), expect_ok=False)["error"]["code"] == "INVALID_EVIDENCE"
+        checkpoint(root, "start", payload=dict(state=state, evidence=dict(requirement_reviewing="核对总数")))
         write(root / "a.cs", "新增")
         row = dict(result="passed", quality="passed", review_mode="self", basis=["a.cs"], summary="审查")
-        checkpoint(root, "review", "business", dict(expected_generation=2, test_code_changed=False,
-                   evidence=dict(implementing="实现", reviewing=row)))
+        impl = dict(result="passed", summary="修改计数", build=dict(command="fixture", errors=1, exit_code=0))
+        request = dict(expected_generation=2, test_code_changed=False, evidence=dict(implementing=impl, reviewing=row))
+        assert checkpoint(root, "review", "business", request, False)["error"]["code"] == "INVALID_EVIDENCE"
+        impl["build"]["errors"] = 0
+        checkpoint(root, "review", "business", request)
         payload = dict(expected_generation=4, cleanup="passed", processes="none", ports=[], report="验收",
                        evidence=dict(verifying=dict(result="passed", review_mode="automated", summary="通过")))
         missing = checkpoint(root, "finish", "business", payload, expect_ok=False)
         assert missing["error"]["code"] == "COVERAGE_MISSING", missing
         payload["business_checks"] = [dict(actual="总数为 3，预期 3", passed=True)]
+        assert checkpoint(root, "finish", "business", payload, False)["error"]["code"] == "COVERAGE_MISSING"
+        payload["business_checks"][0].update(expected="3", source="本地测试输出", acceptance_id="AC2")
+        assert checkpoint(root, "finish", "business", payload, False)["error"]["code"] == "COVERAGE_MISSING"
+        payload["business_checks"][0]["acceptance_id"] = "AC1"
         result = checkpoint(root, "finish", "business", payload)["result"]
         assert "总数为 3" in Path(result["report"]).read_text(encoding="utf8")
 
 
+def test_l2_tracked_and_ignored():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        run_git(root, "init", "-q")
+        write(root / ".gitignore", "private/\n")
+        write(root / "src/build/rules.py", "original")
+        write(root / "private/app.txt", "initial")
+        run_git(root, "add", ".gitignore", "src")
+        state = dict(task_id="hidden", route="L2", review_risk="normal", authorization_text="配置",
+                     authorization_scope=dict(files=["private/app.txt"]))
+        payload = dict(state=state, evidence=dict(requirement_reviewing="只修改配置"))
+        for fields in ({}, dict(verification_goal="business"), dict(verification_goal="business", acceptance_ids=["A", "A"])):
+            error = checkpoint(root, "start", payload=dict(payload, state=dict(state, **fields)), expect_ok=False)
+            assert error["error"]["code"] == "INVALID_INPUT"
+        state["verification_goal"] = "artifact"
+        checkpoint(root, "start", payload=payload)
+        write(root / "private/app.txt", "new")
+        write(root / "src/build/rules.py", "changed")
+        review = dict(result="passed", summary="检查", basis=["private/app.txt"], quality="passed", review_mode="self")
+        request = dict(expected_generation=2, test_code_changed=False,
+                       evidence=dict(implementing=file_implementation("配置"), reviewing=review))
+        error = checkpoint(root, "review", "hidden", request, False)
+        assert error["error"]["code"] == "AUTHORIZATION_SCOPE_VIOLATION"
+        write(root / "src/build/rules.py", "original")
+        assert checkpoint(root, "review", "hidden", request)["result"]["changed_files"] == ["private/app.txt"]
+
+
+def test_draft_cleanup_conflicts():
+    from lxl_checkpoint import common, evolve
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        suite = root / ".lxl-skills/suites/orders.json"
+        case = dict(id="old", name="查询", method="GET", acceptance_id="AC", path="/items", mode="read_only",
+                    expected=dict(status=200, json_equals=dict(ok=True)))
+        write(suite, json.dumps(dict(cases=[case], cleanup=[dict(case, id="clean")])))
+        before = suite.read_bytes()
+        for invalid in (dict(cases=[case, case]), dict(cases=[case], cleanup=[case]), dict(cases=[case], cleanup={})):
+            try:
+                evolve.op_evolve(root, dict(action="record", kind="suite", module="orders", id="dup", **invalid))
+            except common.StateError as exc:
+                assert exc.code == "INVALID_DRAFT"
+            else:
+                raise AssertionError("损坏草案不应落盘")
+        for key, cases, cleanup in (("cross", [dict(case, id="clean")], []),
+                ("cleanup", [dict(case, id="new")], [dict(case, id="clean")]),
+                ("write", [dict(case, id="create", mode="write_isolated", method="POST")], [])):
+            draft = evolve.op_evolve(root, dict(action="record", kind="suite", module="orders", id=key,
+                                                cases=cases, cleanup=cleanup))
+            assert not evolve.op_evolve(root, dict(action="auto-merge-low"))["processed"]
+            try:
+                evolve.op_evolve(root, dict(action="apply", merge_ids=[key], user_confirmed=True, allow_overwrite=True))
+            except common.StateError as exc:
+                assert exc.code in ("INVALID_DRAFT", "SUITE_CONFLICT", "INVALID_SUITE", "CLEANUP_REQUIRED"), exc
+            else:
+                raise AssertionError("无效草案进入正式套件")
+            assert suite.read_bytes() == before and (root / draft["path"]).exists()
+
+
+def test_side_effects_authorization_guard():
+    import http_suite as http
+    from lxl_checkpoint import common, delivery
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        write(root / "appsettings.json", "{}")
+        write(root / "a.txt", "v1")
+        base_state = dict(task_id="ro-task", route="L2", verification_goal="artifact", review_risk="normal",
+                          authorization_text="只读验证", authorization_scope=dict(files=["a.txt"]))
+        for bad_effects in ([], ["unknown"], ["build", "build"], ["readonly_only", "db_write"],
+                            ["readonly_only", "service_start"]):
+            state = dict(base_state, authorization_scope=dict(files=["a.txt"], side_effects=bad_effects))
+            err = checkpoint(root, "start", payload=dict(state=state, evidence=dict(requirement_reviewing="核对范围")),
+                             expect_ok=False)
+            assert err["error"]["code"] == "INVALID_STATE", (bad_effects, err)
+
+        ro_state = dict(base_state, authorization_scope=dict(files=["a.txt"], side_effects=["readonly_only"]))
+        start = checkpoint(root, "start", payload=dict(state=ro_state, evidence=dict(requirement_reviewing="只读检查")))["result"]
+        write(root / "a.txt", "v2")
+        review = dict(result="passed", quality="passed", review_mode="self", basis=["a.txt"], summary="自检")
+        checkpoint(root, "review", "ro-task", dict(expected_generation=start["generation"], test_code_changed=False,
+                   evidence=dict(implementing=file_implementation("更新文件"), reviewing=review)))
+
+        # 1) http_suite 前置拦截未授权写入
+        write_suite = dict(
+            task_id="ro-task", requirement_revision=1, base_url="http://127.0.0.1:9",
+            config_source="appsettings.json", report=".lxl-skills/deliveries/ro-task.md",
+            cases=[dict(id="create", acceptance_id="AC1", name="写", mode="write_isolated", method="POST",
+                        path="/items", extract=dict(id="id"), expected=dict(status=200, json_equals=dict(ok=True)))],
+            cleanup=[dict(id="clean", acceptance_id="CL1", name="删", mode="write_isolated", method="DELETE",
+                          path="/items/{{create.id}}", run_if_extracted=["create.id"],
+                          cleanup_contract=dict(verify_path="/items/{id}", count_path="remaining"),
+                          expected=dict(status=200, json_equals=dict(ok=True)))],
+        )
+        try:
+            http.execute(root, {"suite": write_suite})
+        except http.SuiteError as exc:
+            assert exc.code == "AUTHORIZATION_SCOPE_VIOLATION", exc
+        else:
+            raise AssertionError("只读任务不应执行写入套件")
+
+        # 2) service_verify 前置拦截未授权启服
+        sv_err = service_verify(["run", "--input", "-"], dict(
+            task_id="ro-task", root=str(root), cmd=[sys.executable, "-c", "pass"], cwd=str(root), ports=[18080],
+            cases=[dict(id="ping", path="/ping", expected=dict(status=200, json_equals=dict(ok=True)))]), False)
+        assert sv_err["error"]["code"] == "AUTHORIZATION_SCOPE_VIOLATION", sv_err
+
+        # 3) finish 拦截未授权服务进程，允许纯静态交付
+        finish = dict(expected_generation=4, cleanup="passed", processes="exited", ports=[18080], report="只读核对",
+                      evidence=dict(verifying=dict(result="passed", review_mode="automated", summary="通过")))
+        assert checkpoint(root, "finish", "ro-task", finish, False)["error"]["code"] == "AUTHORIZATION_SCOPE_VIOLATION"
+        finish.update(processes="none", ports=[])
+        assert checkpoint(root, "finish", "ro-task", finish)["result"]["status"] == "completed"
+
+        # 4) 允许启服但未授权写库时，service_verify 与 delivery.reconcile 均拦截写入
+        svc_state = dict(base_state, task_id="svc-only",
+                         authorization_scope=dict(files=["a.txt"], side_effects=["build", "service_start"]))
+        checkpoint(root, "start", payload=dict(state=svc_state, evidence=dict(requirement_reviewing="仅启服只读")))
+        sv_write_err = service_verify(["run", "--input", "-"], dict(
+            task_id="svc-only", root=str(root), cmd=[sys.executable, "-c", "pass"], cwd=str(root), ports=[18080],
+            data_writes=True, cleanup_cmd=[sys.executable, "-c", "print('{\"remaining\":0}')"],
+            cases=[dict(id="ping", path="/ping", expected=dict(status=200, json_equals=dict(ok=True)))]), False)
+        assert sv_write_err["error"]["code"] == "AUTHORIZATION_SCOPE_VIOLATION", sv_write_err
+        fake_sv = dict(passed=True, failures=[], ports_released=True, data_writes=True, data_cleanup="verified_zero",
+                       cleanup=dict(ok=True, exit_code=0, remaining=0),
+                       process=dict(exited=True, stop_method="terminated", ports=[8080], tcp_ready_s=0.1),
+                       ports_final=[dict(port=8080, released=True)], cases=[])
+        try:
+            delivery.reconcile(dict(service_verify=fake_sv), "probe", svc_state["authorization_scope"])
+        except common.StateError as exc:
+            assert exc.code == "AUTHORIZATION_SCOPE_VIOLATION", exc
+        else:
+            raise AssertionError("未授权写库时 reconcile 不应放行 data_writes")
+
+
 def main():
     tests = [
+        test_side_effects_authorization_guard,
+        test_l2_tracked_and_ignored,
+        test_draft_cleanup_conflicts,
         test_l1_handoff_review_scope,
         test_cancel_cleanup_tracking,
         test_service_evidence_coverage,

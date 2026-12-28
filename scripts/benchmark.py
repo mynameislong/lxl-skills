@@ -41,7 +41,7 @@ def main():
                       path="/items/{{c" + str(i-1) + ".id}}" if i else "/items",
                       depends_on=[f"c{i-1}"] if i else []) for i in range(2000)]
         suite = dict(task_id="orders", requirement_revision=1, base_url="http://127.0.0.1:8080",
-                     report=".lxl-skills/deliveries/orders.md", config_source="appsettings.json", cases=chain)
+                     report=".lxl-skills/deliveries/orders.md", config_source="appsettings.json", cases=chain, allow_large_suite=True)
         result = dict(samples=n, chain=sample(n, lambda: http.validate_suite(root, {"suite": suite})))
         sockets = [socket.socket() for _ in range(4)]
         try:

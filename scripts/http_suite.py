@@ -363,6 +363,19 @@ def _prepare_suite(root, payload, *, allow_large=False):
         bad("INVALID_REPORT", "report must be under .lxl-skills/deliveries/")
     if not report.endswith(".md"):
         bad("INVALID_REPORT", "报告必须使用 .md 扩展名")
+    return suite, validate_plan(suite, allow_large=allow_large)
+
+
+def is_write_case(case):
+    method = case["method"].upper()
+    return case["mode"] == "write_isolated" or (
+        method not in ("GET", "HEAD", "OPTIONS")
+        and not (method == "POST" and case["mode"] == "read_only")
+    )
+
+
+def validate_plan(suite, *, allow_large=False):
+    """执行与草案合并共用无副作用的计划校验。"""
     cases = suite.get("cases")
     if not isinstance(cases, list) or not cases:
         bad("INVALID_SUITE", "suite.cases must be a non-empty list")
@@ -381,10 +394,20 @@ def _prepare_suite(root, payload, *, allow_large=False):
     if len(ids) != len(set(ids)):
         bad("INVALID_SUITE", "case ids must be unique")
     known = set(ids)
+    writes = set()
+    extract_map, dep_map = {}, {}
     for case in cases:
         validate_case(case, known)
-        header_rows(case.get("headers"))
-        request_body(case)
+        extract_map[case["id"]] = case.get("extract") or ()
+        dep_map[case["id"]] = case.get("depends_on", ())
+        if "headers" in case:
+            header_rows(case["headers"])
+        if "body" in case:
+            request_body(case)
+        if is_write_case(case):
+            if case["mode"] == "read_only":
+                bad("INVALID_CASE", "写入不能声明为只读")
+            writes.add(case["id"])
         timeout = case.get("timeout_seconds", suite.get("timeout_seconds", 15))
         if type(timeout) is not int or not 1 <= timeout <= 300:
             bad("INVALID_CASE", "超时必须为 1～300 秒")
@@ -393,9 +416,6 @@ def _prepare_suite(root, payload, *, allow_large=False):
         bad("INVALID_SUITE", "transport 必须为 curl 或 auto")
     order = serial_order(cases)
     # 校验业务用例之间的变量引用必须来自前置依赖且已声明 extract。
-    extract_map = {c["id"]: set((c.get("extract") or {}).keys()) for c in cases}
-    dep_map = {c["id"]: set(c.get("depends_on", [])) for c in cases}
-
     def ancestors(cid):
         seen, stack = set(), list(dep_map.get(cid, ()))
         while stack:
@@ -406,19 +426,27 @@ def _prepare_suite(root, payload, *, allow_large=False):
         return seen
 
     for case in cases:
-        refs = list(template_refs([case["path"], case.get("headers"), case.get("body")]))
+        refs = TEMPLATE.findall(case["path"])
+        if "headers" in case:
+            refs.extend(template_refs(case["headers"]))
+        if "body" in case:
+            refs.extend(template_refs(case["body"]))
         if not refs:
             continue
-        # 常见变量由直接上游提供；仅遇跨级引用才追溯一次祖先，避免链式输入反复扫描前缀。
-        allowed_sources = dep_map[case["id"]]
-        if any(source not in allowed_sources for source, _ in refs):
-            allowed_sources = ancestors(case["id"])
+        # 直接上游通常仅一项，跨级引用才追溯祖先，宽依赖只建一次索引。
+        direct = dep_map[case["id"]]
+        allowed_sources = set(direct) if len(direct) > 8 else direct
+        indirect = False
         for ref_id, ref_var in refs:
+            if not indirect and ref_id not in allowed_sources:
+                allowed_sources = ancestors(case["id"])
+                indirect = True
             if ref_id not in allowed_sources:
                 bad("INVALID_CASE", f"Case {case['id']} 引用了非前置依赖变量 {{{{{ref_id}.{ref_var}}}}}")
-            if ref_var not in extract_map.get(ref_id, set()):
+            if ref_var not in extract_map.get(ref_id, ()):
                 bad("INVALID_CASE", f"Case {case['id']} 引用了未声明的提取变量 {{{{{ref_id}.{ref_var}}}}}")
 
+    covered = set()
     cleanup = suite.get("cleanup", [])
     if not isinstance(cleanup, list):
         bad("INVALID_SUITE", "suite.cleanup 必须是列表")
@@ -439,7 +467,8 @@ def _prepare_suite(root, payload, *, allow_large=False):
                 contract = item["cleanup_contract"]
                 if (not isinstance(contract, dict) or set(contract) not in ({"verify_path", "count_path"}, {"verify_path", "list_path"})
                         or not all(isinstance(x, str) and x.strip() for x in contract.values())
-                        or not contract["verify_path"].startswith("/") or "{id}" not in contract["verify_path"]):
+                        or not contract["verify_path"].startswith("/") or contract["verify_path"].startswith("//")
+                        or "{id}" not in owner_values(contract["verify_path"])):
                     bad("INVALID_CASE", "清理契约须预先指定含 {id} 的 verify_path 和数量或列表字段")
             header_rows(item.get("headers"))
             request_body(item)
@@ -453,27 +482,50 @@ def _prepare_suite(root, payload, *, allow_large=False):
                 ref_id, ref_var = expr.split(".", 1)
                 if ref_id not in known and ref_id not in seen_cleanup:
                     bad("INVALID_CASE", f"Cleanup {item['id']} 的 run_if_extracted 引用了未知前置用例 {ref_id}")
-                if ref_var not in extract_map.get(ref_id, set()):
+                if ref_var not in extract_map.get(ref_id, ()):
                     bad("INVALID_CASE", f"Cleanup {item['id']} 的 run_if_extracted 引用了未声明的提取变量 {expr}")
                 ext_trigger_refs.append(ref_id)
             allowed_refs = triggers | seen_cleanup | set(ext_trigger_refs)
             for ref_id, ref_var in template_refs([item["path"], item.get("headers"), item.get("body")]):
                 if ref_id not in allowed_refs:
                     bad("INVALID_CASE", f"Cleanup {item['id']} 引用了未声明归属前置的变量 {{{{{ref_id}.{ref_var}}}}}")
-                if ref_var not in extract_map.get(ref_id, set()):
+                if ref_var not in extract_map.get(ref_id, ()):
                     bad("INVALID_CASE", f"Cleanup {item['id']} 引用了未声明的提取变量 {{{{{ref_id}.{ref_var}}}}}")
+            linked = (triggers | set(ext_trigger_refs)) & writes
+            if linked:
+                if "retry_cleanup" in item:
+                    bad("INVALID_CASE", "历史重试不能兼作本轮清理")
+                rule = item.get("cleanup_contract")
+                if not rule or "resolves_cleanup" in item or item["method"].upper() not in ("DELETE", "POST", "PATCH", "PUT"):
+                    bad("CLEANUP_REQUIRED", "写入须关联清理请求和零残留回查契约")
+                field = rule.get("count_path", rule.get("list_path"))
+                if field.split(".")[-1].lower() in ("code", "errcode", "status"):
+                    bad("INVALID_CASE", "回查字段必须代表剩余数量或列表")
+                refs = template_refs(item["path"])
+                if (len(refs) != 1 or linked != {refs[0][0]}
+                        or "{{" + ".".join(refs[0]) + "}}" not in owner_values(item["path"])):
+                    bad("CLEANUP_REQUIRED", "按原写入提取的唯一标识关联清理路径")
+                covered.update(linked)
+            elif "cleanup_contract" in item:
+                bad("CLEANUP_REQUIRED", "清理契约须绑定本轮写入")
+            elif item["method"].upper() not in ("GET", "HEAD", "OPTIONS"):
+                if item["method"].upper() != "DELETE" or not item.get("retry_cleanup"):
+                    bad("CLEANUP_REQUIRED", "独立删除须关联历史残留编号 retry_cleanup")
             seen_cleanup.add(item["id"])
 
+    if writes - covered:
+        bad("CLEANUP_REQUIRED", f"缺少写入对应的清理和回查：{sorted(writes - covered)}")
     parallel = suite.get("max_parallel", 4)
     if type(parallel) is not int or not 1 <= parallel <= 16:
         bad("INVALID_SUITE", "max_parallel must be 1..16")
-    for optional in ("task_id", "requirement_revision"):
-        if optional in suite and not isinstance(suite[optional], (str, int)):
-            bad("INVALID_SUITE", f"Invalid {optional}")
+    if "task_id" in suite and (not isinstance(suite["task_id"], str) or not common.TASK.fullmatch(suite["task_id"])):
+        bad("INVALID_SUITE", "无效任务编号")
+    if "requirement_revision" in suite and (type(suite["requirement_revision"]) is not int or suite["requirement_revision"] < 1):
+        bad("INVALID_SUITE", "需求版本须为正整数")
     secrets = suite.get("redact", [])
     if not isinstance(secrets, list) or any(not isinstance(item, str) for item in secrets):
         bad("INVALID_SUITE", "redact must be a string list")
-    return suite, order
+    return order
 
 
 def header_rows(headers):
@@ -766,6 +818,24 @@ def _execute_case(executable, suite, case, deadline, extra_secrets=None):
     return row
 
 
+def verify_removal(executable, suite, item, row, owner, deadline, secrets):
+    rule = item["cleanup_contract"]
+    field = "count_path" if "count_path" in rule else "list_path"
+    key = rule[field]
+    path = rule["verify_path"].replace("{id}", owner)
+    row["_contract"] = evidence.digest([path, field, key])
+    if row["result"] != "passed":
+        return
+    expected = {"json_equals": {key: 0}} if field == "count_path" else {"lists": {key: {"count": 0}}}
+    probe = dict(id=item["id"], mode="read_only", name="清理回查", method="GET", path=path,
+                 acceptance_id=item["acceptance_id"], headers=item.get("headers"), expected=dict(status=200, **expected))
+    check = run_case(executable, suite, probe, deadline, secrets)
+    row["checks"].append(dict(name="清理回查 GET " + redact(path, secrets), expected="HTTP 200 且残留为零",
+                              actual="已核零" if check["result"] == "passed" else "未核零", passed=check["result"] == "passed"))
+    if check["result"] != "passed":
+        row["result"] = "failed"
+
+
 def run_suite(executable, suite):
     cases = suite["cases"]
     pending = {case["id"]: case for case in cases}
@@ -866,17 +936,21 @@ def run_suite(executable, suite):
                     if resolved_item is None:
                         row = skipped_case(item, secret_vals)
                     else:
-                        row = run_case(executable, suite, resolved_item, cleanup_deadline,
-                                       runtime_secrets + secret_vals)
-                        # 历史报告只记录标识摘要；优先绑定模板解出的数据标识，静态删除则取末段。
                         values = owner_values(resolved_item["path"])
-                        dynamic = [x for x in values if x not in owner_values(item["path"])]
-                        row["_owners"] = [hashlib.sha256(x.encode()).hexdigest() for x in dynamic or values[-1:]]
-                        if item.get("cleanup_contract") and len(dynamic or values[-1:]) == 1:
-                            rule = item["cleanup_contract"]
-                            owner = (dynamic or values[-1:])[0]
-                            field = "count_path" if "count_path" in rule else "list_path"
-                            row["_contract"] = evidence.digest([rule["verify_path"].replace("{id}", owner), field, rule[field]])
+                        refs = template_refs(item["path"])
+                        owner = str(extracted_store[refs[0][0]][refs[0][1]]) if len(refs) == 1 else None
+                        if item.get("cleanup_contract") and (
+                                not owner or owner not in values or not re.fullmatch(r"[\w.-]+", owner)
+                                or owner in (".", "..")):
+                            row = skipped_case(item, "未核实清理归属")
+                        else:
+                            secrets = runtime_secrets + secret_vals
+                            row = run_case(executable, suite, resolved_item, cleanup_deadline, secrets)
+                            row["_owners"] = [hashlib.sha256(x.encode()).hexdigest() for x in ([owner] if owner else values[-1:])]
+                            if item.get("cleanup_contract"):
+                                if item["method"].upper() == "DELETE" and resolved_item.get("body") is None:
+                                    row["_delete_path"] = evidence.digest(resolved_item["path"])
+                                verify_removal(executable, suite, resolved_item, row, owner, cleanup_deadline, secrets)
                         record_extracted(item["id"], row)
                         connection_errors = connection_errors + 1 if row.get("exit_code") in (6, 7) else 0
                 cleanup_map[item["id"]] = row
@@ -914,6 +988,14 @@ def owner_values(path):
 def validate_rechecks(suite):
     """只有显式关联旧报告的只读零残留断言能销账，重跑同名删除不能替代核实。"""
     for case in suite.get("cleanup", []):
+        if "retry_cleanup" in case:
+            retry = case["retry_cleanup"]
+            if (not isinstance(retry, str) or retry not in suite.get("_pending", [])
+                    or suite.get("report_sha256") != suite.get("_prior_sha")
+                    or case["method"].upper() != "DELETE" or case.get("body") is not None
+                    or template_refs(case["path"]) or "resolves_cleanup" in case
+                    or suite.get("_deletions", {}).get(retry) != evidence.digest(case["path"])):
+                bad("INVALID_CASE", "重试删除须匹配原始清理路径、编号和上轮摘要")
         if "resolves_cleanup" not in case:
             continue
         key = case["resolves_cleanup"]
@@ -948,53 +1030,6 @@ def validate_rechecks(suite):
             zero = False
         if not zero:
             bad("INVALID_CASE", "请为指定残留数量或列表长度断言整数零")
-
-
-def previous_cases(path, suite):
-    """只复用明确指定的同任务、同需求版本和同目标的验收明细。"""
-    if not suite.get("incremental"):
-        return []
-    if not path.is_file() or not suite.get("task_id") or not suite.get("requirement_revision"):
-        bad("INVALID_REPORT", "增量重验需要原报告、任务编号及需求版本")
-    raw = path.read_bytes()
-    if suite.get("report_sha256") != hashlib.sha256(raw).hexdigest():
-        bad("INVALID_REPORT", "增量重验需要匹配上轮 report_sha256")
-    text = raw.decode("utf-8")
-    prefix = ("---\nartifact: test_report\n"
-              f"task_id: {suite['task_id']}\nrequirement_revision: {suite['requirement_revision']}\n")
-    target = f"- 配置来源：`{suite['config_source']}`\n- 目标：`{suite['base_url']}`\n"
-    if not text.startswith(prefix) or target not in text:
-        bad("INVALID_REPORT", "原报告归属或测试目标不同")
-    header, _, body = text.partition("\n---\n")
-    if "http_status_required: true" not in header.splitlines():
-        bad("INVALID_REPORT", "上轮未强制核对 HTTP 状态，请全量重验")
-    graph = next((line[14:] for line in header.splitlines() if line.startswith("dependencies: ")), None)
-    if graph is None:
-        bad("INVALID_REPORT", "旧报告缺少依赖记录，请全量重验")
-    dependencies = json.loads(graph)
-    rerun = {case["id"] for case in suite["cases"]}
-    for key, deps in dependencies.items():
-        if key not in rerun and rerun.intersection(deps):
-            bad("INVALID_SUITE", f"请同时重验关联用例 {key}")
-    suite["_previous_dependencies"] = dependencies
-    inherit_cleanup(raw, suite)
-    business_body = body.partition("\n## 清理结果\n")[0]
-    rows = []
-    for block in business_body.split("\n<details><summary>")[1:]:
-        title, _, _ = block.partition("</summary>")
-        case_id = title.partition(" ")[0]
-        result = title.rpartition(" · ")[2]
-        if not ID.fullmatch(case_id) or result not in ("passed", "failed", "skipped") or not block.strip().endswith("</details>"):
-            bad("INVALID_REPORT", "原报告用例明细不完整")
-        rows.append({"case_id": case_id, "result": result,
-                     "saved": "<details><summary>" + block.rstrip()})
-    counts = {key: sum(row["result"] == key for row in rows) for key in ("passed", "failed", "skipped")}
-    if (not rows or len({row["case_id"] for row in rows}) != len(rows)
-            or any(f"{key}: {count}" not in header.splitlines() for key, count in counts.items())):
-        bad("INVALID_REPORT", "原报告统计与明细不一致")
-    if "delivery" not in suite:
-        suite["delivery"] = body.partition("# 综合交付报告\n")[2].partition("\n## 测试结果\n")[0].strip()
-    return rows
 
 
 def render_case_details(lines, item):
@@ -1065,13 +1100,19 @@ def markdown_report(suite, results, cleanup_results=None):
             if row["result"] == "passed":
                 owners.pop(case["resolves_cleanup"], None)
                 pending.discard(case["resolves_cleanup"])
+                suite["_deletions"].pop(case["resolves_cleanup"], None)
                 row["resolved"] = case["resolves_cleanup"]
+        elif "retry_cleanup" in case:
+            # 重试不会新增写入，原责任一直保留至独立回查通过。
+            continue
         elif row["result"] != "passed" and not row.get("not_needed"):
             # 以原报告摘要标识批次，同一清理编号可跨轮积累多项残留。
             row["pending"] = suite.get("_prior_sha", "initial")[:16] + ":" + case["id"]
             pending.add(row["pending"])
             if row.get("_contract"):
                 suite["_contracts"][row["pending"]] = row["_contract"]
+            if row.get("_delete_path"):
+                suite["_deletions"][row["pending"]] = row["_delete_path"]
             if row.get("_owners"):
                 owners[row["pending"]] = row["_owners"]
     overall = "passed" if not (failed or skipped or c_failed or pending) else "failed"
@@ -1108,7 +1149,7 @@ def markdown_report(suite, results, cleanup_results=None):
     for item in results:
         start = len(lines)
         render_case_details(lines, item)
-        saved_rows.append(dict(case_id=item["case_id"], result=item["result"],
+        saved_rows.append(dict(case_id=item["case_id"], acceptance_id=item.get("acceptance_id"), result=item["result"],
                                saved=redact(chr(10).join(lines[start:]).strip(), all_secrets)))
     history_start = len(lines)
     previous_cleanup = suite.get("_previous_cleanup_raw", "")
@@ -1128,7 +1169,7 @@ def markdown_report(suite, results, cleanup_results=None):
     elif previous_cleanup:
         lines.extend(["## 清理结果", "", previous_cleanup, ""])
     suite["_run"].update(rows=saved_rows, dependencies=dependencies, owners=owners,
-                         pending=sorted(pending), contracts=suite["_contracts"],
+                         pending=sorted(pending), contracts=suite["_contracts"], deletions=suite["_deletions"],
                          history=redact(chr(10).join(lines[history_start + 1:]).strip(), all_secrets),
                          delivery=redact(suite.get("delivery", ""), all_secrets))
     totals = {
@@ -1226,7 +1267,10 @@ def export_sanitized_suite(root, relative_path, suite):
         "cases": [sanitize_case_for_export(c, secrets) for c in suite["cases"]],
     }
     if suite.get("cleanup"):
-        exported["cleanup"] = [sanitize_case_for_export(c, secrets) for c in suite["cleanup"]]
+        cleaned = [sanitize_case_for_export(c, secrets) for c in suite["cleanup"]
+                   if "retry_cleanup" not in c]
+        if cleaned:
+            exported["cleanup"] = cleaned
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(exported, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".suite-", suffix=".tmp")
@@ -1280,12 +1324,29 @@ def prepare_run(root, suite, path):
     """验收范围按版本冻结。无任务编号的临时套件不得作为正式交付凭证。"""
     task = suite.get("task_id") or path.stem
     revision = suite.get("requirement_revision")
+    has_writes = any(is_write_case(c) for c in suite["cases"])
+    if has_writes and suite.get("task_id"):
+        allowed = evidence.task_side_effects(root, task)
+        if allowed is not None and "db_write" not in allowed:
+            bad("AUTHORIZATION_SCOPE_VIOLATION", "当前任务未授权写入测试数据")
     prior = evidence.load(root, task)
+    suite["_deletions"] = dict((prior or {}).get("deletions", {}))
     binding = evidence.binding(root, task)
     target = evidence.digest([suite["config_source"], suite["base_url"]])
-    plan = {x["id"]: evidence.digest([x["acceptance_id"], x["method"], x["path"], x["expected"],
-                                      x.get("depends_on", []), x.get("extract", {})]) for x in suite["cases"]}
+    config_sha = evidence.config_digest(root, suite["config_source"])
+    environment = evidence.digest([suite.get("environment_id"), suite.get("_service_context"), suite.get("noproxy")])
+
+    def case_hash(x, legacy=False):
+        fields = [x["acceptance_id"], x["method"], x["path"], x["expected"],
+                  x.get("depends_on", []), x.get("extract", {})]
+        if not legacy:
+            fields.extend([x["mode"], x.get("headers"), x.get("body"), "body" in x])
+        return evidence.digest(fields)
+
+    plan = {x["id"]: case_hash(x) for x in suite["cases"]}
     prior_rows = []
+    if suite.get("incremental") and (not suite.get("task_id") or not revision):
+        bad("INVALID_REPORT", "增量重验须指定任务和需求版本")
     if prior:
         if prior["report"] != suite["report"] or not path.is_file():
             bad("INVALID_REPORT", "任务已绑定报告路径，不能另起同编号报告")
@@ -1294,6 +1355,10 @@ def prepare_run(root, suite, path):
             bad("INVALID_REPORT", "当前报告已变更，不能覆盖或复用")
         if prior["target"] != target and (prior["pending"] or revision == prior["revision"]):
             bad("INVALID_REPORT", "验收目标不符，请先核清原任务")
+        legacy = "config_sha256" not in prior
+        if (suite.get("incremental") or (prior["pending"] and not legacy)) and (
+                prior.get("config_sha256") != config_sha or prior.get("environment") != environment):
+            bad("INVALID_REPORT", "配置或环境变化，先核清原目标残留后全量重验")
         if revision != prior["revision"]:
             if suite.get("incremental"):
                 bad("INVALID_REPORT", "需求变更须全量重验")
@@ -1314,7 +1379,8 @@ def prepare_run(root, suite, path):
                 suite.setdefault("delivery", prior["delivery"])
             elif original.keys() - plan.keys():
                 bad("COVERAGE_MISSING", f"缺失必验项：{sorted(original.keys() - plan.keys())}")
-            if any(original[x] is not None and original[x] != plan[x] for x in original.keys() & plan.keys()):
+            compare = {x["id"]: case_hash(x, True) for x in suite["cases"]} if legacy else plan
+            if any(original[x] is not None and original[x] != compare[x] for x in original.keys() & plan.keys()):
                 bad("PLAN_CHANGED", "验收标准、路径或断言变化须更新需求版本")
             plan = {**original, **plan}
         suite.update(_pending=prior["pending"], _owners=prior["owners"], _prior_sha=digest,
@@ -1324,21 +1390,18 @@ def prepare_run(root, suite, path):
             bad("INVALID_REPORT", "缺少结构化验收记录，禁止回退旧报告")
         if path.exists() and not suite.get("incremental"):
             preserve_previous_revision(path, suite)
-        prior_rows = previous_cases(path, suite)
+        if suite.get("incremental"):
+            bad("INVALID_REPORT", "缺少可复用的请求和配置摘要，请全量重验")
         if path.exists() and suite.get("task_id"):
-            # 旧版没有结构化计划；迁移时保留历史必验编号，不能把未重跑项悄悄删除。
-            if prior_rows:
-                for row in prior_rows:
-                    plan.setdefault(row["case_id"], None)
-            else:
-                old = path.read_text(encoding="utf8")
-                if f"requirement_revision: {revision}" in old.splitlines()[:5]:
-                    body = old.partition(chr(10) + "## 测试结果" + chr(10))[2]
-                    business = body.partition(chr(10) + "## 清理结果" + chr(10))[0]
-                    ids = {line.split(" ", 1)[0].removeprefix("<details><summary>")
-                           for line in business.splitlines() if line.startswith("<details><summary>")}
-                    if ids - plan.keys():
-                        bad("COVERAGE_MISSING", "迁移旧报告须覆盖已有业务用例")
+            # 旧版没有请求摘要，按原报告中所有必验编号全量迁移。
+            old = path.read_text(encoding="utf8")
+            if f"requirement_revision: {revision}" in old.splitlines()[:5]:
+                body = old.partition(chr(10) + "## 测试结果" + chr(10))[2]
+                business = body.partition(chr(10) + "## 清理结果" + chr(10))[0]
+                ids = {line.split(" ", 1)[0].removeprefix("<details><summary>")
+                       for line in business.splitlines() if line.startswith("<details><summary>")}
+                if ids - plan.keys():
+                    bad("COVERAGE_MISSING", "迁移旧报告须覆盖已有业务用例")
     # 预先登记核销契约，避免同版本重跑时临时更换计数含义。
     frozen = dict(prior.get("cleanup_plan", {})) if prior and prior["revision"] == revision else {}
     for item in suite.get("cleanup", []):
@@ -1353,7 +1416,9 @@ def prepare_run(root, suite, path):
         elif key in frozen and any(item.get(x) for x in ("run_if_passed", "run_if_extracted")):
             bad("PLAN_CHANGED", "创建关联的清理不能移除原回查契约")
     suite["_run"] = dict(schema=1, task=task, revision=revision, run=uuid.uuid4().hex,
+                         config_source=suite["config_source"], config_sha256=config_sha, environment=environment,
                          cleanup_plan=frozen, service_required=suite.get("_nested_service") is True,
+                         has_writes=has_writes or bool(suite.get("incremental") and prior and prior.get("has_writes")),
                          parent=prior["run"] if prior else None, target=target, binding=binding,
                          report=suite["report"], plan=plan)
     return prior_rows
@@ -1397,6 +1462,8 @@ def _execute_locked(root, suite, report_path, marker, details, export_suite, dia
         if current != suite.get("_prior_sha") or common.link(report_path):
             bad("REPORT_CHANGED", "验收期间报告被修改，已保留中断标记")
         record = suite["_run"]
+        if record["config_sha256"] != evidence.config_digest(root, record["config_source"]):
+            bad("INVALID_REPORT", "执行期间配置变化，请核实本轮写入后全量重验")
         if record["binding"] != evidence.binding(root, record["task"]):
             bad("STALE_GENERATION", "执行期间检查点发生变化，需核实本轮写入")
         record.update(sha256=hashlib.sha256(raw).hexdigest(), result=totals["result"])

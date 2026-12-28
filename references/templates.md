@@ -10,23 +10,23 @@
 
 在技能目录执行 `python scripts/checkpoint.py <操作> --root <项目绝对路径>`，除 `start`/`init`/`status`/`profile` 外加 `--task-id <ID>`；除 `status` 外经 stdin 传单个 UTF-8 JSON 对象。仅退出码 0 且 `ok=true` 才继续；失败保留现场不猜成功。
 
-- `start`：L2 推荐入口，传 `state`（必填 `task_id`、`route`、`authorization_scope.files`、`authorization_text`；L2 填 `review_risk: "normal"|"high"`；`scan_root`、`requirement_revision=1`、`retry_counts`、具体文件路径 `planned_files` 及缺省 `evidence.authorized`/`requirement_reviewing` 由工具自动补齐）。工具自动采集基线与脏文件，并返回最新 `generation`、`next_action` 与规则元数据（`--full-rules` 取全文）。
-- 新任务在 `state.verification_goal` 记录方案目标。业务功能填 `business`，单纯启服检查填 `probe`，仅交付文档、脚本等填 `artifact`。缺省沿用旧版兼容路径。
-- `review`：传 `expected_generation`、`test_code_changed`（布尔）、`evidence.implementing` 与 `evidence.reviewing`（含 `quality=passed`、覆盖全部变更的 `basis` 及 `review_mode`：普通 L2 为 `self`，高风险为 `independent`）。改测试时同批附 `test_preparation`/`test_reviewing`。
-- `finish`：传 `expected_generation`、`evidence.verifying`（含 `review_mode`: `automated`/`independent`）、`cleanup=passed`、`processes=exited`（无进程填 `none`）、`ports` 数组及综合 Markdown `report`（由工具写入 `.lxl-skills/deliveries/<taskId>.md`，**禁止先手工写该文件**；若 `http_suite.py` 已落盘同名报告则改传 `report_sha256`）。**若直接传 `service_verify`（`service_verify.py run` 返回的 `result`），工具自动补齐 `cleanup`/`processes`/`ports` 及内嵌 `http_suite` 的 `report_sha256`**。成功后自动清理状态，每项目保留最近 10 份成功报告。
-- 业务验收按实际来源提交内置用例、HTTP 批测报告或验证命令结果。直接 curl、项目自带测试等单独提交 `business_checks`，逐项记录 `passed` 和脱敏 `actual`。按已确认标准复核预期与实测。纯启服传 `service_verify`，仅交付脚本写明执行状态。
+- `start` 传 `state` 的任务 ID、路线、授权文件及授权摘要，另传 `evidence.requirement_reviewing` 实际复核结论。`authorization_scope.side_effects` 可选声明允许的副作用枚举（`build`、`service_start`、`db_write`、`ddl`、`readonly_only`，缺省沿用默认授权；`readonly_only` 与启服/写库/DDL 互斥，执行器与 `finish` 前置拦截越权副作用）。默认需求版本 1，风险 high，自动采集基线和具体计划路径。后续用返回的 `generation`，`--full-rules` 可取规则全文。
+- 新 L2（含 `init`）须在 `state.verification_goal` 选 `business`（另填非空唯一 `acceptance_ids`）、`probe`（仅启服）或 `artifact`（仅文件）。更改目标或编号须随重新授权递增版本。已有检查点沿用原流程。
+- `review` 同批传测试变更布尔值、实现和审查。`implementing.build` 复用原命令、退出码和错误数，确实无需构建时填 `{"not_applicable":"原因"}`。审查须 `quality=passed` 且 `basis` 覆盖全部变更，改测试时附 `test_preparation` 和 `test_reviewing`。普通任务自审和自动验收，高风险用 `independent` 并分别填不同的 `executor` 和 `source`（执行者与结果出处）。
+- `finish` 传验收结论、清理、进程（未启动填 `none`）、端口和报告正文。禁止提前手写同名报告。HTTP 批测后改传 `report_sha256`。直接传 `service_verify` 的 `result` 可带入资源清理与嵌套报告摘要。成功后清理本任务状态和临时证据，保留全部 Markdown 报告。
+- 业务逐项覆盖必验编号，用 HTTP 或内置用例的 `acceptance_id`（内置默认用例 ID），项目测试、验证命令等按下例交 `business_checks`。纯启服交服务结果，文件交付核对实际变更。命令与证据均须脱敏。
 - `status` / `check`：`status` 省略 `--task-id` 返回多任务与锁总览；`check` 只读重算变更并校验授权范围（`--diagnostics` 附耗时与边界提示）。
 - `init` / `transition`：兼容旧任务单步推进；修复退回用 `result=repair_required` 并提供稳定 `cause`（同根因最多 3 次）。
 
 精简检查点最小输入示例（无需翻查脚本源码）：
 
 ```json
-// start（无需 --task-id；evidence 可省略自动按 authorization_text 补齐）
-{"state":{"task_id":"demo-20261217","route":"L2","verification_goal":"business","review_risk":"normal","authorization_scope":{"files":["src/a.cs"]},"authorization_text":"用户授权摘要"}}
+// start（无需 --task-id）
+{"state":{"task_id":"demo-20261217","route":"L2","verification_goal":"business","acceptance_ids":["AC1"],"review_risk":"normal","authorization_scope":{"files":["src/a.cs"]},"authorization_text":"授权修复分页"},"evidence":{"requirement_reviewing":"核对分页口径和测试范围"}}
 // review（--task-id demo-20261217）
-{"expected_generation":2,"test_code_changed":false,"evidence":{"implementing":"已实现并构建0错误","reviewing":{"result":"passed","quality":"passed","review_mode":"self","basis":["src/a.cs"],"summary":"自检通过"}}}
+{"expected_generation":2,"test_code_changed":false,"evidence":{"implementing":{"result":"passed","summary":"修复计数","build":{"command":"dotnet build","exit_code":0,"errors":0}},"reviewing":{"result":"passed","quality":"passed","review_mode":"self","basis":["src/a.cs"],"summary":"自检通过"}}}
 // finish（--task-id demo-20261217；传 service_verify 可自动带入清理/进程/端口/report_sha256）
-{"expected_generation":4,"evidence":{"verifying":{"result":"passed","review_mode":"automated","summary":"验收通过"}},"business_checks":[{"passed":true,"actual":"分页总数与预期均为 3"}],"cleanup":"passed","processes":"exited","ports":[8080],"report":"# 综合报告\n..."}
+{"expected_generation":4,"evidence":{"verifying":{"result":"passed","review_mode":"automated","summary":"验收通过"}},"business_checks":[{"acceptance_id":"AC1","passed":true,"expected":"3","actual":"总数 3","source":"分页集成测试输出"}],"cleanup":"passed","processes":"exited","ports":[8080],"report":"# 综合报告\n..."}
 ```
 
 ## L1 升级交接

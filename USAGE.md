@@ -118,9 +118,9 @@ bash ./scripts/install.sh
 
 各版本变化见[更新记录](CHANGELOG.md)。独立 HTTP 验收通过并完成清理后执行 `finish-test`，详见[验收收尾](references/test-report.md#独立-http-验收)。
 
-## 2.7.0 升级与基准
+## 2.8.0 升级与基准
 
-L1 按影响选择验收项，中途升级时交接已改文件及前后摘要。新 L2 任务按方案指定验收目标，业务验收提供实测证据。取消后用 `status` 核对清理状态，完成后用 `settle-cancel` 登记。详见[检查点协议](references/templates.md)及[任务控制](references/task-control.md)。
+L1 按影响选择验收项，中途升级时交接已改文件及前后摘要。新 L2 任务声明验收目标、复核和构建结果，业务验收按必验编号提供实测证据。写入须清理并核零。成功交付保留所有 Markdown 报告。取消后用 `status` 核对清理状态，完成后用 `settle-cancel` 登记。详见[检查点协议](references/templates.md)及[任务控制](references/task-control.md)。
 
 服务业务用例必填状态码及断言；旧画像首次复用前核对配置，确认后重存摘要。正式验收范围、历史核销、异常恢复见[验收规则](references/test-report.md#2616-验收规则)。诊断字段 transport 和 curl_reasons 可统计实际执行器及回退原因。业务写入、带认证请求和 POST 保留 curl；不根据方法名猜测读写安全性。
 

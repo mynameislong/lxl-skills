@@ -108,6 +108,8 @@ def validate(data, project, folder, verify_sidecars=True):
     flow.validate_authorization_scope(data["authorization_scope"])
     if "verification_goal" in data and data["verification_goal"] not in ("business", "probe", "artifact"):
         bad("INVALID_STATE", "验收目标仅支持 business、probe、artifact")
+    if data.get("evidence_version"):
+        flow.validate_goal(data)
     if "cancel_cleanup" in data:
         cleanup = data["cancel_cleanup"]
         if (data["status"] != "cancelled" or not isinstance(cleanup, dict)
@@ -275,7 +277,7 @@ def summary(data, digest):
     manifests = data["manifest_meta"]
     return {
         "kind": "v3",
-        **{k: data[k] for k in ("verification_goal", "cancel_cleanup", "l1_files") if k in data},
+        **{k: data[k] for k in ("verification_goal", "acceptance_ids", "cancel_cleanup", "l1_files") if k in data},
         "task_id": data["task_id"],
         "state_version": V,
         "generation": data["generation"],
@@ -442,10 +444,9 @@ def op_init(args):
     if is_git:
         repo_root = manifest.git_repo_root(project)
         raw_paths, raw_untracked = manifest.git_status_snapshot(repo_root)
-        baseline_dirty = sorted(manifest.filtered_git_paths(
-            project, repo_root, scan_root, raw_paths))
-        initial_untracked = sorted(manifest.filtered_git_paths(
-            project, repo_root, scan_root, raw_untracked))
+        initial_untracked = sorted(manifest.filtered_git_paths(project, repo_root, scan_root, raw_untracked))
+        dirty = manifest.filtered_git_paths(project, repo_root, scan_root, raw_paths - raw_untracked, tracked=True)
+        baseline_dirty = sorted(dirty.union(initial_untracked))
     else:
         baseline_dirty = []
         initial_untracked = []
@@ -457,6 +458,7 @@ def op_init(args):
         "project_root": str(project),
         "scan_root": scan_root,
         "baseline_type": baseline_type,
+        "scan_version": 2,
         "branch": branch if baseline_type == "git" else None,
         "baseline_head": head if baseline_type == "git" else None,
         "baseline_dirty_files": baseline_dirty,
@@ -477,13 +479,19 @@ def op_init(args):
     }
     if "verification_goal" in data:
         generated["verification_goal"] = data["verification_goal"]
+    if generated["route"] == "L2":
+        flow.validate_goal(data)
+        flow.validate_authorization_scope(generated["authorization_scope"])
+        if not generated["authorization_scope"].get("files"):
+            bad("INVALID_INPUT", "请提供授权文件范围")
+        generated.update(evidence_version=2, acceptance_ids=data.get("acceptance_ids", []),
+                         compact=True, delivery_id=uuid.uuid4().hex)
     with lock(folder, task):
         if path.exists() or path.is_symlink():
             bad("ALREADY_EXISTS", "Refusing to replace an existing state")
-        current = manifest.build_baseline_manifest(project, scan_root, baseline_type)
+        current = manifest.build_baseline_manifest(project, generated, repo_root if is_git else None)
         baseline = current
         if handoff:
-            flow.validate_authorization_scope(generated["authorization_scope"])
             baseline = manifest.inherit_l1(project, scan_root, current, handoff, head)
             generated["changed_files"] = manifest.changed(baseline, current)
             if flow.authorization_violations(generated["changed_files"], generated["authorization_scope"]):
@@ -514,11 +522,12 @@ def op_init(args):
                     bad("INVALID_INPUT", "review_risk 仅支持 normal 或 high")
                 generated["review_risk"] = risk
             generated["compact"] = True
-            generated["delivery_id"] = uuid.uuid4().hex
-            # start 快捷入口允许省略套话阶段摘要，缺省时按授权文本补齐。
+            if generated["route"] == "L1":
+                generated["delivery_id"] = uuid.uuid4().hex
             ev = dict(request.get("evidence")) if isinstance(request.get("evidence"), dict) else {}
             ev.setdefault("authorized", f"已确认授权：{generated['authorization_text'][:80]}")
-            ev.setdefault("requirement_reviewing", "已按同一需求版本复核代码与边界")
+            if generated["route"] == "L1":
+                ev.setdefault("requirement_reviewing", "沿用已确认的轻量任务范围")
             request = {**request, "evidence": ev}
             scan = (baseline, current, current, initial_untracked)
             rules = flow.batch(args, generated, request, scan, "implementing")
@@ -719,13 +728,16 @@ def compact_step(args, request, data, scan, path, project, body):
     rules = flow.batch(args, data, request, scan, end)
     if data["status"] != "completed":
         return stage_result(data, save(path, data, body, project), rules)
-    request = delivery.reconcile(request, data.get("verification_goal"))
+    request = delivery.reconcile(request, data.get("verification_goal"), data["authorization_scope"])
     check_cleanup(request)
     validate(data, project, path.parent)
     if "delivery_id" not in data:
         data["delivery_id"] = hashlib.sha256(path.read_bytes()).hexdigest()
     report = delivery.deliver(project, data, request) if data["route"] == "L2" else None
-    path.unlink()
+    try:
+        path.unlink()
+    except OSError as exc:
+        bad("CLEANUP_PENDING", f"请按原输入重试清理检查点：{exc}")
     out = {"task_id": args.task_id, "status": "completed", "report": report}
     pending = evolve.pending_summary(project)
     if pending.get("threshold_reached"):
@@ -849,6 +861,8 @@ def main():
         "profile": op_profile,
         "evolve": op_evolve,
     }[args.operation](args)
+    if args.operation in ("finish", "finish-test") and result["status"] == "completed":
+        common.remove_empty(common.root(args.root) / ".lxl-skills" / "state")
     if args.diagnostics and args.operation != "check":
         # 耗时仅附加到返回值，不写入检查点，避免干扰状态摘要和旧报告。
         result["diagnostics"] = {"timing_ms": {

@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 
 from .common import SHA, StateError, bad, is_link, link, loads, read_regular, relative
 
+INTERNAL = {".git", ".hg", ".svn", ".lxl-skills"}
 SKIP_DIRS = {".git", ".hg", ".svn", ".lxl-skills", "node_modules", ".venv", "venv",
              "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "coverage",
              ".next", ".nuxt", "dist", "build", "bin", "obj", "target"}
@@ -287,7 +288,7 @@ def project_relative_from_repo(repo_root, project, value):
     return relative_path.as_posix()
 
 
-def filtered_git_paths(project, repo_root, scan_root, values):
+def filtered_git_paths(project, repo_root, scan_root, values, *, tracked=False):
     # 仓库前缀一轮只算一次。Git 的 -z 输出使用斜杠，按完整路径段匹配子项目。
     prefix = project.relative_to(repo_root).as_posix()
     prefix = "" if prefix == "." else prefix + "/"
@@ -298,7 +299,7 @@ def filtered_git_paths(project, repo_root, scan_root, values):
         relative_path = value[len(prefix):]
         if scan_root != "." and relative_path != scan_root and not relative_path.startswith(scan_root + "/"):
             continue
-        if SKIP_DIRS.isdisjoint(relative_path.split("/")):
+        if (INTERNAL if tracked else SKIP_DIRS).isdisjoint(relative_path.split("/")):
             out.add(relative(relative_path))
     return out
 
@@ -333,23 +334,46 @@ def full_manifest(project, scan_root):
     return ordered_manifest(files)
 
 
-def git_baseline_manifest(project, scan_root):
-    repo_root = git_repo_root(project)
-    result = git_run(repo_root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-    values = {decode_git_path(item) for item in result.stdout.split(b"\x00") if item}
-    relative_paths = filtered_git_paths(project, repo_root, scan_root, values)
-    files = {}
-    for relative_path in relative_paths:
-        digest = digest_file(project, relative_path)
-        if digest is not None:
-            files[relative_path] = digest
-    return ordered_manifest(files)
+def explicit_files(data):
+    scan_root = data["scan_root"]
+    scope = data.get("authorization_scope")
+    planned = data.get("planned_files", [])
+    if (not isinstance(scope, dict) or not isinstance(scope.get("files", []), list)
+            or not isinstance(planned, list) or any(not isinstance(x, str) for x in planned + scope.get("files", []))):
+        bad("INVALID_STATE", "计划和授权路径须为字符串数组")
+    names = set(planned) | set(scope.get("files", []))
+    paths = set()
+    for name in names:
+        if any(x in name for x in "*?["):
+            continue
+        relative(name)
+        if not INTERNAL.isdisjoint(name.split("/")) or (scan_root != "." and not name.startswith(scan_root + "/")):
+            bad("INVALID_SCAN_ROOT", f"授权文件不在可检查范围内：{name}")
+        paths.add(name)
+    return paths
 
 
-def build_baseline_manifest(project, scan_root, baseline_type):
-    if baseline_type == "git":
-        return git_baseline_manifest(project, scan_root)
-    return full_manifest(project, scan_root)
+def update_files(project, files, paths):
+    for name in paths:
+        digest = digest_file(project, name)
+        if digest is None:
+            files.pop(name, None)
+        else:
+            files[name] = digest
+    return files
+
+
+def build_baseline_manifest(project, data, repo_root=None):
+    # 已跟踪源码不按目录名排除。未跟踪项复用启动时的 status，避免再次遍历工作区。
+    paths = explicit_files(data)
+    if data["baseline_type"] == "git":
+        result = git_run(repo_root, "ls-files", "-z", "--cached")
+        tracked = (decode_git_path(item) for item in result.stdout.split(b"\x00") if item)
+        paths.update(filtered_git_paths(project, repo_root, data["scan_root"], tracked, tracked=True))
+        paths.update(data["untracked_files"])
+        return ordered_manifest(update_files(project, {}, paths))
+    files = full_manifest(project, data["scan_root"])
+    return update_files(project, files, paths - files.keys())
 
 
 def inherit_l1(project, scan_root, current, handoff, head):
@@ -360,7 +384,7 @@ def inherit_l1(project, scan_root, current, handoff, head):
     original = dict(current)
     for name, row in handoff["files"].items():
         relative(name)
-        if (not SKIP_DIRS.isdisjoint(name.split("/"))
+        if (not INTERNAL.isdisjoint(name.split("/"))
                 or (scan_root != "." and not name.startswith(scan_root + "/"))
                 or not isinstance(row, dict) or set(row) != {"before", "after"}):
             bad("INVALID_HANDOFF", f"无法继承路径或缺少前后摘要：{name}")
@@ -392,8 +416,10 @@ def load_manifests(folder, data):
 def refresh_current_manifest(project, folder, data):
     baseline, previous = load_manifests(folder, data)
     scan_root = data["scan_root"]
+    # 旧任务沿用采集基线时的范围，避免把未曾纳入的既有文件误报为新增。
+    expanded = data.get("scan_version") == 2
     if data["baseline_type"] == "non_git":
-        current = full_manifest(project, scan_root)
+        current = build_baseline_manifest(project, data) if expanded else full_manifest(project, scan_root)
         return baseline, previous, current, []
     repo_root, head = git_root_head(project)
     if data["baseline_head"] != head:
@@ -401,7 +427,9 @@ def refresh_current_manifest(project, folder, data):
     status_paths, raw_untracked = git_status_snapshot(repo_root)
     # 未跟踪记录是 status 的子集；分区后只做一次子项目映射及路径校验。
     current_untracked = sorted(filtered_git_paths(project, repo_root, scan_root, raw_untracked))
-    candidates = filtered_git_paths(project, repo_root, scan_root, status_paths - raw_untracked)
+    candidates = filtered_git_paths(project, repo_root, scan_root, status_paths - raw_untracked, tracked=expanded)
+    if expanded:
+        candidates.update(explicit_files(data))
     candidates.update(current_untracked)
     # 恢复原修改、撤销暂存新增等操作会让路径从 status 消失，但仍改变了用户的初始工作区。
     candidates.update(data["baseline_dirty_files"])
@@ -409,13 +437,7 @@ def refresh_current_manifest(project, folder, data):
     candidates.update(data["untracked_files"])
     if baseline is not previous:
         candidates.update(changed(baseline, previous))
-    current = dict(previous)
-    for relative_path in sorted(candidates):
-        digest = digest_file(project, relative_path)
-        if digest is None:
-            current.pop(relative_path, None)
-        else:
-            current[relative_path] = digest
+    current = update_files(project, dict(previous), candidates)
     # previous 已验签且候选路径逐项安全核对；只在写快照的边界再规范化排序。
     return baseline, previous, current, current_untracked
 

@@ -146,6 +146,16 @@ def history_ok(data):
         bad("INVALID_STATE", "blocked_from disagrees with history")
 
 
+SIDE_EFFECTS = ("build", "service_start", "db_write", "ddl", "readonly_only")
+DEFAULT_SIDE_EFFECTS = frozenset(("build", "service_start", "db_write"))
+
+
+def allowed_side_effects(scope):
+    if isinstance(scope, dict) and "side_effects" in scope:
+        return frozenset(scope["side_effects"])
+    return DEFAULT_SIDE_EFFECTS
+
+
 def validate_authorization_scope(value):
     if not isinstance(value, dict) or not value:
         bad("INVALID_STATE", "authorization_scope is empty")
@@ -158,6 +168,14 @@ def validate_authorization_scope(value):
         for item in files:
             if not item or item.startswith("/") or "\\" in item or ".." in PurePosixPath(item).parts:
                 bad("INVALID_STATE", f"Invalid authorization pattern: {item!r}")
+    if "side_effects" in value:
+        effects = value["side_effects"]
+        if (not isinstance(effects, list) or not effects
+                or any(not isinstance(item, str) or item not in SIDE_EFFECTS for item in effects)
+                or len(effects) != len(set(effects))):
+            bad("INVALID_STATE", f"authorization_scope.side_effects 须为非空唯一枚举：{list(SIDE_EFFECTS)}")
+        if "readonly_only" in effects and set(effects) & {"service_start", "db_write", "ddl"}:
+            bad("INVALID_STATE", "readonly_only 不能与启服、写库或 DDL 副作用并存")
 
 
 def next_action(data):
@@ -216,6 +234,43 @@ def authorization_violations(paths, scope):
     return [path for path in paths if not any(fnmatchcase(path, pattern) for pattern in patterns)]
 
 
+def nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def validate_goal(data):
+    goal = data.get("verification_goal")
+    ids = data.get("acceptance_ids", [])
+    if goal not in ("business", "probe", "artifact"):
+        bad("INVALID_INPUT", "L2 须声明业务、探活或文件交付目标")
+    if (not isinstance(ids, list) or any(not nonempty(x) or x != x.strip() for x in ids)
+            or len(set(ids)) != len(ids) or bool(ids) != (goal == "business")):
+        bad("INVALID_INPUT", "仅业务目标须给出非空、不重复的 acceptance_ids")
+
+
+def validate_execution(data, row):
+    stage = data["status"]
+    if stage == "implementing":
+        build = row.get("build")
+        if not isinstance(build, dict):
+            bad("INVALID_EVIDENCE", "请复用已有构建结果或说明不适用的原因")
+        if set(build) == {"not_applicable"} and nonempty(build["not_applicable"]):
+            return
+        if (set(build) != {"command", "exit_code", "errors"} or not nonempty(build.get("command"))
+                or any(type(build[k]) is not int or build[k] != 0 for k in ("exit_code", "errors"))):
+            bad("INVALID_EVIDENCE", "构建须有命令、退出码 0 和错误数 0")
+    if row.get("review_mode") == "independent" and stage in ("reviewing", "test_reviewing", "verifying"):
+        if not all(nonempty(row.get(k)) for k in ("executor", "source")):
+            bad("INVALID_EVIDENCE", "独立执行须记录执行者和结果来源")
+        if stage == "verifying":
+            for prior in reversed(data["stage_evidence"]):
+                if prior["from"] == "implementing":
+                    break
+                if prior.get("review_mode") == "independent" and any(
+                        prior.get(k, "").strip().casefold() == row[k].strip().casefold() for k in ("executor", "source")):
+                    bad("INVALID_EVIDENCE", "独立审查和验收不能复用同一执行者或结果来源")
+
+
 def advance(args, data, request, scan, *, risk_escalation=False, reuse_changes=False):
     """同一批次共享扫描结果，每一步仍按原有状态机核对证据。"""
     if (type(request.get("expected_generation")) is not int
@@ -253,6 +308,8 @@ def advance(args, data, request, scan, *, risk_escalation=False, reuse_changes=F
             and data["status"] in ("reviewing", "test_reviewing", "verifying")
             and mode not in ("self", "automated", "independent", "role_isolated")):
         bad("INVALID_EVIDENCE", "须记录实际审查或验收方式")
+    if data.get("evidence_version") and result == "passed":
+        validate_execution(data, evidence)
     if mode == "role_isolated" and not (isinstance(evidence.get("approval"), str)
                                         and evidence["approval"].strip()):
         bad("INVALID_EVIDENCE", "降级须提供本阶段用户授权")
@@ -273,6 +330,8 @@ def advance(args, data, request, scan, *, risk_escalation=False, reuse_changes=F
         data["retry_counts"][cause] = count + 1
     allowed = {"test_code_changed", "planned_files", "next_action",
                "requirement_revision", "authorization_text", "authorization_scope"}
+    if data.get("evidence_version"):
+        allowed.update(("acceptance_ids", "verification_goal"))
     if changes.keys() - allowed:
         bad("INVALID_INPUT", "Unsupported state changes")
     baseline, previous, new, current_untracked = scan
@@ -312,6 +371,10 @@ def advance(args, data, request, scan, *, risk_escalation=False, reuse_changes=F
             renewed and revision == data["requirement_revision"] + 1
             and auth.issubset(changes)):
         bad("IMMUTABLE_REVISION", "Requirement revision requires renewed authorization")
+    if changes.keys() & {"verification_goal", "acceptance_ids"}:
+        if not renewed or not auth.issubset(changes):
+            bad("AUTHORIZATION_IMMUTABLE", "变更验收范围须随需求版本重新授权")
+        validate_goal({**data, **changes})
     old = data["status"]
     prior = None
     if old in RECONFIRM_STAGES and target == "awaiting_confirmation":
@@ -326,6 +389,8 @@ def advance(args, data, request, scan, *, risk_escalation=False, reuse_changes=F
         if authorization_violations(new_changed, scope):
             bad("AUTHORIZATION_SCOPE_VIOLATION", "新范围须覆盖已完成的实际变更")
         prior = {key: data[key] for key in ("authorization_scope", "authorization_text", "authorization_time")}
+        if data.get("evidence_version"):
+            prior.update(verification_goal=data["verification_goal"], acceptance_ids=data["acceptance_ids"])
         data["authorization_time"] = timestamp()
         data.pop("pending_renewal", None)
     if (old, target) == ("implementing", "reviewing"):
@@ -355,6 +420,12 @@ def advance(args, data, request, scan, *, risk_escalation=False, reuse_changes=F
         "approval": evidence.get("approval"),
         "cause": evidence.get("cause"),
     })
+    if data.get("evidence_version") and result == "passed":
+        saved = data["stage_evidence"][-1]
+        if old == "implementing":
+            saved["build"] = evidence["build"]
+        if mode == "independent" and old in ("reviewing", "test_reviewing", "verifying"):
+            saved.update(executor=evidence["executor"], source=evidence["source"])
     if prior:
         data["stage_evidence"][-1]["prior_authorization"] = prior
     if (old, target) == ("implementing", "reviewing"):
