@@ -10,8 +10,8 @@ from .verification import pending_cleanup
 from .common import bad, link, read_regular, remove_empty, report_guard
 from .flow import allowed_side_effects, nonempty
 
-REPORT_VERSION = "2.8.0"
-REPORT_VERSIONS = ("2.6.1", "2.6.2", "2.6.7", "2.6.8", "2.6.9", "2.6.10", "2.6.11", "2.6.12", "2.6.13", "2.6.14", "2.6.15", "2.6.16", "2.7.0", REPORT_VERSION)
+REPORT_VERSION = "2.8.1"
+REPORT_VERSIONS = ("2.6.1", "2.6.2", "2.6.7", "2.6.8", "2.6.9", "2.6.10", "2.6.11", "2.6.12", "2.6.13", "2.6.14", "2.6.15", "2.6.16", "2.7.0", "2.8.0", REPORT_VERSION)
 
 
 def reconcile(request, goal=None, scope=None):
@@ -99,8 +99,11 @@ def check_cleanup(request):
             while True:
                 try:
                     with socket.socket(family) as probe:
-                        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                             probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                        elif os.name != "nt":
+                            # 同 service_verify：TIME_WAIT 不是监听残留，真监听仍绑不上。
+                            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                         probe.bind(("", port))
                         probe.listen()
                     break

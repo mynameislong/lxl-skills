@@ -215,6 +215,10 @@ def _tcp_bind_free(port: int, host: str, family: int) -> bool | None:
     try:
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        elif os.name != "nt":
+            # POSIX 下刚关闭的连接处于 TIME_WAIT，不设 REUSEADDR 会误判端口未释放；
+            # 真有监听者时 bind 仍会 EADDRINUSE，不影响判定。
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((host, port))
         return True
     except OSError as exc:

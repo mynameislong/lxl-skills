@@ -3,7 +3,7 @@ name: lxl-skills
 description: 仅在用户显式调用时，分析当前目录的 Markdown、图片与软件需求，并按授权闭环推进实现、审查、自动 curl 验收与交付。
 metadata:
   short-description: 显式触发的开发任务闭环
-  version: "2.8.0"
+  version: "2.8.1"
   schema-version: "3"
 ---
 
