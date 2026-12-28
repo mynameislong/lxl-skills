@@ -925,7 +925,8 @@ def test_install_recovery_diagnostics():
         return
     installer = SCRIPT.with_name("install.ps1")
     with tempfile.TemporaryDirectory() as temp:
-        project = Path(temp)
+        # CI 的 TEMP 可能是 8.3 短路径，安装器输出长路径；先归一化再断言。
+        project = Path(temp).resolve()
         claude = project / "claude-skills"
         codex = project / "codex-skills"
         maintenance = project / "claude-skills.lxl-skills-backups"
@@ -1332,7 +1333,7 @@ def test_install_backup_folding_and_prune():
         return
     installer = SCRIPT.with_name("install.ps1")
     with tempfile.TemporaryDirectory() as temp:
-        project = Path(temp)
+        project = Path(temp).resolve()
         claude = project / "claude-skills"
         codex = project / "codex-skills"
         maint = project / "claude-skills.lxl-skills-backups"
@@ -3164,24 +3165,28 @@ def test_install_antigravity_sync_and_doctor():
         agy = project / "antigravity-skills"
         base = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(installer),
                 "-ClaudeDir", str(claude), "-CodexDir", str(codex), "-AntigravityDir", str(agy)]
-        inst = subprocess.run(base, capture_output=True, text=True)
+        inst = subprocess.run(base, capture_output=True, text=True, encoding="utf-8", errors="replace")
         assert inst.returncode == 0, inst.stdout + inst.stderr
         assert "antigravity | 安装" in inst.stdout
         assert (agy / "lxl-skills" / ".lxl-skills-install").is_file()
         assert "disable-model-invocation:" not in (agy / "lxl-skills" / "SKILL.md").read_text(encoding="utf-8")
-        doc = subprocess.run(base + ["-Doctor"], capture_output=True, text=True)
+        doc = subprocess.run(base + ["-Doctor"], capture_output=True, text=True, encoding="utf-8", errors="replace")
         assert doc.returncode == 0 and "antigravity | 副本校验通过" in doc.stdout, doc.stdout + doc.stderr
         # 修改反重力副本中任意包内文件后，Doctor 应识别为待同步，-Sync 应恢复并备份。
         write(agy / "lxl-skills" / "USAGE.md", "drifted")
-        stale = subprocess.run(base + ["-Doctor"], capture_output=True, text=True)
+        stale = subprocess.run(base + ["-Doctor"], capture_output=True, text=True, encoding="utf-8", errors="replace")
         assert stale.returncode != 0 and "antigravity | 副本待同步或有本地改动" in stale.stdout, stale.stdout
-        synced = subprocess.run(base + ["-Sync"], capture_output=True, text=True)
+        synced = subprocess.run(base + ["-Sync"], capture_output=True, text=True, encoding="utf-8", errors="replace")
         assert synced.returncode == 0 and "antigravity | 同步并备份" in synced.stdout, synced.stdout + synced.stderr
-        doc2 = subprocess.run(base + ["-Doctor"], capture_output=True, text=True)
+        doc2 = subprocess.run(base + ["-Doctor"], capture_output=True, text=True, encoding="utf-8", errors="replace")
         assert doc2.returncode == 0 and "antigravity | 副本校验通过" in doc2.stdout, doc2.stdout + doc2.stderr
 
 
 def main():
+    # Windows CI 默认 cp1252，打印中文失败信息会二次崩溃并掩盖真因。
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     tests = [
         test_install_antigravity_sync_and_doctor,
         test_side_effects_authorization_guard,
