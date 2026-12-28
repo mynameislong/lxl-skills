@@ -1621,6 +1621,21 @@ def test_http_base_suite_and_export():
             o2 = json.loads(r2.stdout.decode("utf-8"))
             assert o2["ok"] is True and o2["result"]["passed"] == 2 and o2["result"]["failed"] == 0, o2
 
+            import http_suite as http
+            export = ".lxl-skills/suites/complete.json"
+            full = dict(suite2["suite"], task_id="complete", requirement_revision=1,
+                        report=".lxl-skills/deliveries/complete.md",
+                        cases=suite1["suite"]["cases"] + suite2["suite"]["cases"])
+            first = http.execute(project, {"suite": full}, export_suite=export)
+            partial = dict(full, cases=full["cases"][1:], incremental=True, report_sha256=first["report_sha256"])
+            retry = http.execute(project, {"suite": partial}, export_suite=export)
+            assert retry["passed"] == 2 and retry["exported_suite"] is None and retry["export_skipped"]
+            assert len(http.load_base_suite(project, export)[0]) == 2
+            inc_new = ".lxl-skills/suites/inc-only.json"
+            assert http.write_export(project, inc_new, {"schema_version": 1, "incremental": True, "cases": []}) == inc_new
+            assert http.write_export(project, inc_new, {"schema_version": 1, "incremental": True, "cases": [{"id": "x"}]}) is None
+            assert json.loads((project / inc_new).read_text(encoding="utf-8"))["cases"] == []
+
             # 失败时不得写入导出套件
             suite3 = {
                 "suite": {
@@ -2243,6 +2258,15 @@ def test_service_verify_assertions_template_and_bridge():
     tpl2 = service_verify(["template", "--mode", "l2"])["result"]
     assert tpl1["mode"] == "l1" and "cases" in tpl1["template"]
     assert tpl2["mode"] == "l2" and "http_suite" in tpl2["template"]
+    import http_suite as http
+    tpl = service_verify(["template", "--mode", "l2", "--scenario", "write-read"])["result"]["template"]
+    plan = tpl["http_suite"]["payload"]["suite"]
+    http.validate_plan(dict(plan, _nested_service=True, _external_cleanup=True))
+    assert plan["cases"][1]["depends_on"] == [plan["cases"][0]["id"]] and tpl["cleanup_cmd"]
+    for patch in [dict(depends_on=["other"]), dict(assert_len={"data": {"min": "1"}}),
+                  dict(assert_len={"data": {"min": 2, "max": 1}}), dict(assert_order=[1])]:
+        spec = dict(tpl1["template"], cases=[dict(tpl1["template"]["cases"][0], **patch)])
+        assert service_verify(["run", "--input", "-"], spec, False)["error"]["code"] == "INVALID_CASE"
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -2289,7 +2313,10 @@ def test_service_verify_assertions_template_and_bridge():
         })["result"]
 
         # 2) 用 service_verify.py run 同时测高频断言 + http_suite 桥接
+        evidence_file = project / ".lxl-skills/evidence/bridge-l2/check.py"
+        write(evidence_file, "temporary")
         run_res = service_verify(["run", "--input", "-"], payload={
+            "temporary_files": ["check.py"],
             "cmd": [sys.executable, "-B", str(srv), str(port)],
             "cwd": str(project),
             "ports": [port],
@@ -2338,6 +2365,7 @@ def test_service_verify_assertions_template_and_bridge():
         }, expect_ok=False)
         assert conflict["error"]["code"] == "VERIFICATION_FAILED"
         assert (project / ".lxl-skills/state/bridge-l2.md").exists()
+        assert evidence_file.exists() and run_res["temporary_evidence"]["task"] == "bridge-l2"
         # 3) finish 直接透传 service_verify（免手抄 cleanup/processes/ports/report_sha256）
         fin_res = checkpoint(project, "finish", "bridge-l2", payload={
             "expected_generation": rev_res["generation"],
@@ -2387,6 +2415,32 @@ def test_service_verify_init_profile():
         # 生成的草案可直接被 checkpoint.py profile --write 校验并落盘
         saved = checkpoint(project, "profile", payload={"user_confirmed": True, "profile": prof}, extra=["--write"])["result"]
         assert saved["present"] is True and saved["stale"] is False
+
+
+def test_profile_multiple_hosts():
+    from lxl_checkpoint import profile
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        launch = "A/Properties/launchSettings.json"
+        for name in ("A", "B"):
+            write(root / name / (name + ".csproj"), '<Project Sdk="Microsoft.NET.Sdk.Web"/>')
+        write(root / launch, '{"profiles":{"A":{"applicationUrl":"http://localhost:8881"}}}')
+        write(root / "B/appsettings.json", '{"Urls":"http://localhost:8882"}')
+        cmd = ["init-profile", "--root", str(root)]
+        options = service_verify(cmd)["result"]
+        assert options["host_candidates"] == ["A/A.csproj", "B/B.csproj"] and "ports" not in options["profile"]
+        draft = service_verify(cmd + ["--host", "A/A.csproj"])["result"]["profile"]
+        assert draft["ports"] == [8881] and draft["config_sources"] == [launch]
+        assert "A/A.csproj" in draft["commands"]["build"]
+        for raw_host in ("A\\A.csproj", ".\\A\\A.csproj", "./A/A.csproj"):
+            win_draft = service_verify(cmd + ["--host", raw_host])["result"]["profile"]
+            assert win_draft["startup_project"] == "A/A.csproj" and win_draft["ports"] == [8881]
+        write(root / ".lxl-skills/profile.json", json.dumps(draft))
+        old = profile.read_profile(root)
+        assert old["stale"] and launch in old["unverified_configs"] and not old["changed_configs"]
+        profile.write_profile(root, dict(user_confirmed=True, profile=draft))
+        write(root / launch, '{"profiles":{"A":{"applicationUrl":"http://localhost:8883"}}}')
+        assert profile.read_profile(root)["changed_configs"] == [launch]
 
 
 def test_service_verify_encoding_and_python_env():
@@ -2961,6 +3015,8 @@ def test_cancel_cleanup_tracking():
         final = settle(True)["result"]
         assert final["status"] == "cancelled" and final["cancel_cleanup"]["status"] == "passed"
         assert settle()["error"]["code"] == "INVALID_TRANSITION"
+        overview = checkpoint(root, "status")["result"]
+        assert overview["count"] == 0 and overview["settled_cancelled"] == ["cancel-me"]
         assert (root / "a.cs").read_text(encoding="utf8") == "保留"
 
 
@@ -3044,6 +3100,44 @@ def test_l2_tracked_and_ignored():
         assert error["error"]["code"] == "AUTHORIZATION_SCOPE_VIOLATION"
         write(root / "src/build/rules.py", "original")
         assert checkpoint(root, "review", "hidden", request)["result"]["changed_files"] == ["private/app.txt"]
+
+
+def test_draft_batch_preflight():
+    from unittest.mock import patch
+    from lxl_checkpoint import common, evolve
+    import http_suite as http
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        folder = root / ".lxl-skills/suites"
+        case = dict(id="query", name="查询", method="GET", acceptance_id="AC", path="/items",
+                    mode="read_only", expected=dict(status=200, json_equals=dict(ok=True)))
+        def record(key, row, **opts):
+            evolve.op_evolve(root, dict(action="record", kind="suite", module="orders", id=key, cases=[row], **opts))
+        for i in range(10):
+            record(f"d{i}", dict(case, id=f"q{i}"))
+        (folder / "_drafts/bad.json").write_bytes(bytes([255]))
+        with patch.object(evolve, "_load_existing_suite_ids", wraps=evolve._load_existing_suite_ids) as reads:
+            summary = evolve.pending_summary(root)
+            assert reads.call_count == 1 and summary["by_risk"]["auto_low"] == 10, summary
+        record("dup", dict(case, id="q1"))
+        for req in [dict(action="apply", merge_ids=["d0", "d1", "dup"]), dict(action="auto-merge-low")]:
+            try:
+                evolve.op_evolve(root, req)
+            except common.StateError as exc:
+                assert exc.code == "SUITE_CONFLICT", exc
+            else:
+                raise AssertionError("批内冲突未拦截")
+            assert not (folder / "orders.json").exists() and len(list((folder / "_drafts").glob("*.json"))) == 12
+        record("external", dict(case, id="add", method="POST", mode="write_isolated"), requires_external_cleanup=True)
+        evolve.op_evolve(root, dict(action="apply", merge_ids=["d0", "d1", "external"], user_confirmed=True))
+        target = ".lxl-skills/suites/orders.json"
+        assert len(http.load_base_suite(root, target, external=True)[0]) == 3
+        try:
+            http.load_base_suite(root, target)
+        except http.SuiteError as exc:
+            assert exc.code == "CLEANUP_REQUIRED"
+        else:
+            raise AssertionError("未绑定清理的外层套件应被拒绝")
 
 
 def test_draft_cleanup_conflicts():
@@ -3376,7 +3470,27 @@ def test_external_cleanup_and_post_rpc_cleanup():
             },
             "cleanup_cmd": [sys.executable, "-c", "print('{\"remaining\": 0}')"],
         }
+        import hashlib
+        export = ".lxl-skills/suites/outer.json"
+        spec["http_suite"]["export_suite"] = export
         ok_res = service_verify(["run", "--input", "-"], payload=spec)["result"]
+        ok_suite = ok_res["http_suite"]["result"]
+        assert ok_suite["exported_suite"] == export and "_deferred_export" not in ok_suite
+        assert hashlib.sha256((project / ok_suite["report"]).read_bytes()).hexdigest() == ok_suite["report_sha256"]
+        assert json.loads((project / export).read_text(encoding="utf8"))["requires_external_cleanup"]
+        # 升版缺旧摘要时不启动、不导入、不写备份。
+        marker = project / "unexpected"
+        verify = [sys.executable, "-c", "from pathlib import Path; Path('unexpected').touch()"]
+        raw = spec["http_suite"]["payload"]["suite"]
+        for patch, code in [({"requirement_revision": 2}, "INVALID_REPORT"),
+                            ({"cases": [dict(raw["cases"][0], path="/new")]}, "PLAN_CHANGED")]:
+            invalid = dict(spec, cmd=verify, data_writes=True, verify_cmd=verify,
+                           http_suite=dict(spec["http_suite"], payload={"suite": dict(raw, **patch)}))
+            error = service_verify(["run", "--input", "-"], invalid, False)["error"]
+            assert error["code"] == code and not marker.exists(), error
+            assert error["recovery"]["report_sha256"] == ok_suite["report_sha256"]
+            assert error["recovery"]["previous_revision"] == 1
+        assert not list((project / ".lxl-skills/deliveries").glob("*.r*.md"))
         assert ok_res["passed"] is True and ok_res["data_writes"] is True and ok_res["data_cleanup"] == "verified_zero", ok_res
         assert ok_res["http_suite"]["ok"] is True and ok_res["http_suite"]["result"]["result"] == "passed", ok_res
         report_text = (project / ".lxl-skills/deliveries/ext-clean-1.md").read_text(encoding="utf-8")
@@ -3393,8 +3507,116 @@ def test_external_cleanup_and_post_rpc_cleanup():
                 )
             },
         }
+        bad_spec["http_suite"]["export_suite"] = export
+        write(project / export, "previous")
         fail_res = service_verify(["run", "--input", "-"], payload=bad_spec)["result"]
         assert fail_res["passed"] is False and fail_res["data_cleanup"] == "pending", fail_res
+        failed = fail_res["http_suite"]["result"]
+        report = (project / failed["report"]).read_text(encoding="utf8")
+        assert "result: failed" in report and "未确认零残留" in report and "已核验残留为 0" not in report
+        assert failed["final_result"] == "failed" and failed["exported_suite"] is None
+        assert (project / export).read_text(encoding="utf8") == "previous"
+        assert checkpoint(project, "status", "ext-clean-2")["result"]["status"] == "verification_pending"
+        dirty = bad_spec["http_suite"]["payload"]["suite"]
+        moved = dict(dirty, base_url="http://127.0.0.1:1", requirement_revision=2)
+        invalid = dict(bad_spec, http_suite=dict(bad_spec["http_suite"], payload=dict(suite=moved)))
+        assert service_verify(["run", "--input", "-"], invalid, False)["error"]["code"] == "CLEANUP_PENDING"
+        fixed = dict(bad_spec, cleanup_cmd=spec["cleanup_cmd"])
+        assert service_verify(["run", "--input", "-"], fixed)["result"]["passed"]
+        assert checkpoint(project, "status")["result"]["status"] == "no_active_task"
+
+        # 业务用例失败时跳过 verify_cmd，不继续执行无意义的辅助验证。
+        fail_suite = dict(
+            spec["http_suite"]["payload"]["suite"],
+            task_id="ext-clean-3",
+            report=".lxl-skills/deliveries/ext-clean-3.md",
+            cases=[dict(spec["http_suite"]["payload"]["suite"]["cases"][0],
+                        expected={"status": 200, "json_equals": {"ok": False}})],
+        )
+        biz_fail_spec = dict(spec, data_writes=True, verify_cmd=verify,
+                             http_suite={"root": str(project), "payload": {"suite": fail_suite}})
+        biz_fail = service_verify(["run", "--input", "-"], biz_fail_spec)["result"]
+        assert biz_fail["passed"] is False and biz_fail["verify_cmd"] is None and not marker.exists(), biz_fail
+
+        # 纯只读 base_suite + 外层非 JSON cleanup_cmd 不得误判为写操作。
+        ro_suite_path = ".lxl-skills/suites/ro-base.json"
+        write(project / ro_suite_path, json.dumps({
+            "schema_version": 1,
+            "cases": [{
+                "id": "ro-ping", "acceptance_id": "AC-RO", "name": "只读查询",
+                "mode": "read_only", "method": "POST", "path": "/query",
+                "headers": {"Content-Type": "application/json"}, "body": {"page": 1},
+                "expected": {"status": 200, "json_equals": {"status": 200}},
+            }],
+        }))
+        ro_spec = dict(spec, data_writes=False, cleanup_cmd=[sys.executable, "-c", "print('cleaned temp')"])
+        ro_spec["http_suite"] = {
+            "root": str(project),
+            "base_suite": ro_suite_path,
+            "payload": {
+                "suite": {
+                    "task_id": "ro-base-1",
+                    "requirement_revision": 1,
+                    "base_url": f"http://127.0.0.1:{svc_port}",
+                    "config_source": spec["http_suite"]["payload"]["suite"]["config_source"],
+                    "report": ".lxl-skills/deliveries/ro-base-1.md",
+                    "cases": [],
+                }
+            },
+        }
+        ro_res = service_verify(["run", "--input", "-"], ro_spec)["result"]
+        assert ro_res["passed"] is True and ro_res["data_writes"] is False and ro_res["data_cleanup"] == "none", ro_res
+
+
+def test_temporary_file_ownership():
+    from lxl_checkpoint import evidence, common, delivery
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        folder = root / ".lxl-skills/evidence/demo"
+        write(folder / "run.py", "original")
+        write(folder / "other.py", "unknown")
+        write(folder.parent / "other/run.py", "other")
+        names = evidence.temporary_files(root, "demo", ["run.py"])
+        def clean(task, files):
+            request = dict(service_verify=dict(temporary_evidence=dict(task=task, files=files)))
+            delivery.cleanup_evidence(root, "demo", None, request)
+        write(folder / "run.py", "changed")
+        for task, files in [("other", names), ("demo", {"../other/run.py": ""}), ("demo", names)]:
+            try:
+                clean(task, files)
+            except common.StateError:
+                continue
+            raise AssertionError("归属或内容不符时必须拒绝清理")
+        assert (folder / "run.py").read_text() == "changed"
+        write(folder / "run.py", "original")
+        clean("demo", names)
+        assert not (folder / "run.py").exists() and (folder / "other.py").exists()
+        assert (folder.parent / "other/run.py").exists()
+
+
+def test_post_residual_recheck():
+    import http_suite as http
+    from lxl_checkpoint import evidence
+    item = dict(id="check", name="回查", acceptance_id="CL-1", method="POST", path="/page",
+                mode="read_only", headers={"Content-Type": "application/json"},
+                body={"code": "EXT_1"}, resolves_cleanup="r1:del",
+                residual_check=dict(owner="EXT_1", count_path="page.totalCount"),
+                expected=dict(status=200, json_equals={"page.totalCount": 0}))
+    suite = dict(cases=[dict(id="query", name="查询", acceptance_id="AC-1", mode="read_only",
+                             method="GET", path="/ping", expected=dict(status=200, text_contains=["ok"]))],
+                 cleanup=[item], report_sha256="abc", _prior_sha="abc", _pending=["r1:del"],
+                 _contracts={"r1:del": evidence.digest(["POST", "/page", item["body"], "count_path", "page.totalCount"])})
+    http.validate_plan(suite)
+    http.validate_rechecks(suite)
+    for patch in [dict(path="/other"), dict(mode="write_isolated"), dict(body={"code": "EXT_2"}),
+                  dict(expected=dict(status=200, json_equals={"page.totalCount": 1}))]:
+        changed = dict(suite, cleanup=[dict(item, **patch)])
+        try:
+            http.validate_plan(changed)
+            http.validate_rechecks(changed)
+        except http.SuiteError:
+            continue
+        raise AssertionError(patch)
 
 
 def main():
@@ -3403,10 +3625,13 @@ def main():
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     tests = [
+        test_temporary_file_ownership,
+        test_post_residual_recheck,
         test_external_cleanup_and_post_rpc_cleanup,
         test_install_antigravity_sync_and_doctor,
         test_side_effects_authorization_guard,
         test_l2_tracked_and_ignored,
+        test_draft_batch_preflight,
         test_draft_cleanup_conflicts,
         test_l1_handoff_review_scope,
         test_cancel_cleanup_tracking,
@@ -3425,6 +3650,7 @@ def main():
         test_service_verify_redact_strict_exit_and_unified_schema,
         test_http_suite_config_noproxy_extracted_cleanup_and_incremental_cleanup,
         test_evolve_draft_notice_and_merge,
+        test_profile_multiple_hosts,
         test_profile_ports_and_start_defaults,
         test_http_malformed_structures,
         test_shadow_detection_compatibility,

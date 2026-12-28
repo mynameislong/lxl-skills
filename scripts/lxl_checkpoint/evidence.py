@@ -2,8 +2,12 @@
 import hashlib
 import json
 import os
+import re
 import tempfile
+from pathlib import Path
 from . import common
+
+WAITING = "- 等待外层服务验收、清理及资源释放确认。"
 
 
 def digest(value):
@@ -15,6 +19,37 @@ def location(project, task):
     if common.link(folder):
         common.bad("UNSAFE_PATH", "验收记录目录不能是链接")
     return folder / (digest(str(task).casefold()) + ".json")
+
+
+def temporary_files(project, task, names, *, cleanup=False):
+    """只识别本任务专属目录下显式登记的普通文件，绝不递归删除。"""
+    if (not isinstance(task, str) or not common.TASK.fullmatch(task)
+            or not isinstance(names, dict if cleanup else list)):
+        common.bad("INVALID_INPUT", "临时证据须提供有效任务编号和文件清单")
+    base = project / ".lxl-skills"
+    folder = base / "evidence" / task
+    if any(common.link(p) for p in (base, folder.parent, folder)):
+        common.bad("UNSAFE_PATH", "临时证据不能经过链接")
+    registered = {}
+    for name in names:
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,150}[A-Za-z0-9_]", name):
+            common.bad("UNSAFE_PATH", "临时证据仅接受任务目录内的文件名")
+        path = folder / name
+        if cleanup and not path.exists() and not common.link(path):
+            continue
+        sha = hashlib.sha256(common.read_regular(path, "UNSAFE_PATH")).hexdigest()
+        if cleanup and sha != names[name]:
+            common.bad("CLEANUP_PENDING", f"临时文件已变化，已保留：{name}")
+        registered[name] = sha
+    if cleanup:
+        for name in registered:
+            try:
+                (folder / name).unlink(missing_ok=True)
+            except OSError as exc:
+                common.bad("CLEANUP_PENDING", f"临时文件清理失败，可按原输入重试：{exc}")
+        common.remove_empty(folder)
+        common.remove_empty(folder.parent)
+    return registered
 
 
 def load(project, task):
@@ -45,7 +80,6 @@ def write(project, record):
             os.fsync(stream.fileno())
         os.replace(tmp, path)
     finally:
-        from pathlib import Path
         Path(tmp).unlink(missing_ok=True)
 
 
@@ -111,7 +145,7 @@ def require_latest(project, task, path, revision, request):
     return record
 
 
-def incomplete_runs(project):
+def incomplete_runs(project, task=None):
     """总览覆盖独立验收；PID 或锁存在都不足以授权清理，不自动删除标记。"""
     folder = project / ".lxl-skills" / "deliveries"
     if common.link(folder):
@@ -129,10 +163,26 @@ def incomplete_runs(project):
         except (common.StateError, OSError, ValueError, AttributeError):
             row["state"] = "unknown"
         rows.append(row)
+    # 内层已完成时运行标记已移除，外层仍可能中断或清理失败。
+    records = project / ".lxl-skills" / "evidence"
+    if common.link(records):
+        common.bad("UNSAFE_PATH", "验收记录目录不能是链接")
+    pattern = digest(str(task).casefold()) if task else "?" * 64
+    for path in records.glob(pattern + ".json"):
+        try:
+            data = common.loads(common.read_regular(path, "INVALID_REPORT").decode("utf8"))
+            if not isinstance(data, dict) or not data.get("service_pending"):
+                continue
+            if path != location(project, data.get("task")) or data.pop("checksum", None) != digest(data):
+                common.bad("INVALID_REPORT", "无效的服务验收记录")
+            rows.append(dict(task=data["task"], report=data["report"], state="service_pending",
+                             next_action="核对本轮清理与资源释放，按原任务重新验收"))
+        except (common.StateError, OSError, ValueError, KeyError):
+            rows.append(dict(state="unknown", marker=path.name, next_action="核实验收记录"))
     return rows
 
 
-def finalize_service(project, suite, result):
+def finalize_service(project, suite, result, publish=None):
     """仅结束本次嵌套轮次；若已有下一轮，不得用迟到的旧结果覆盖。"""
     nested = (result.get("http_suite") or {}).get("result") or {}
     if not nested.get("report_sha256"):
@@ -143,5 +193,41 @@ def finalize_service(project, suite, result):
         record = load(project, task)
         if not record or record["sha256"] != nested["report_sha256"]:
             common.bad("STALE_GENERATION", "服务验收对应的批测轮次已变更")
-        record["service_passed"] = result["passed"]
+        raw = common.read_regular(path, "INVALID_REPORT")
+        if (not record.get("service_pending") or record["report"] != nested["report"]
+                or hashlib.sha256(raw).hexdigest() != record["sha256"]
+                or record["binding"] != binding(project, task)
+                or record["config_sha256"] != config_digest(project, record["config_source"])):
+            common.bad("STALE_GENERATION", "外层验收期间报告、检查点或配置已变化")
+        passed = result["passed"] and nested["result"] == "passed"
+        verdict = "passed" if passed else "failed"
+        note = "- 外层验收、清理和资源释放已通过。" if passed else "- 外层验收未通过，请核实失败步骤和资源状态。"
+        if result.get("data_cleanup") == "verified_zero":
+            note += " cleanup_cmd 已核验残留为 0。"
+        elif result.get("data_cleanup") == "pending":
+            note += " cleanup_cmd 未确认零残留。"
+        header, sep, body = raw.decode("utf8").partition("\n---\n")
+        if not sep or "\nresult: pending\n" not in header or not body.endswith(WAITING + "\n"):
+            common.bad("INVALID_REPORT", "缺少外层待确认标记")
+        # 发布失败保留待核验状态，不能让旧摘要成为通过凭证。
+        if passed and publish:
+            exported = publish()
+            nested["exported_suite"] = exported
+            if exported is None:
+                nested["export_skipped"] = "增量重验保留原套件，请另存或全量验收"
+        header = header.replace("\nresult: pending\n", f"\nresult: {verdict}\n", 1)
+        raw = (header + sep + body.removesuffix(WAITING + "\n") + note + "\n").encode("utf8")
+        fd, name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+            os.replace(name, path)
+        finally:
+            Path(name).unlink(missing_ok=True)
+        record.update(service_passed=passed, result=verdict, sha256=hashlib.sha256(raw).hexdigest(),
+                      external_pending=result.get("data_cleanup") == "pending",
+                      service_pending=not passed and (result.get("data_cleanup") == "pending"
+                          or not result["process"]["exited"] or not result["ports_released"]
+                          or bool(result.get("cleanup") and not result["cleanup"].get("ok"))))
         write(project, record)
+        nested.update(report_sha256=record["sha256"], final_result=verdict)

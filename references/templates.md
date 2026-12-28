@@ -10,6 +10,7 @@
 
 在技能目录执行 `python scripts/checkpoint.py <操作> --root <项目绝对路径>`，除 `start`/`init`/`status`/`profile` 外加 `--task-id <ID>`；除 `status` 外经 stdin 传单个 UTF-8 JSON 对象。仅退出码 0 且 `ok=true` 才继续；失败保留现场不猜成功。
 
+- 临时验收脚本放在 `.lxl-skills/evidence/<task_id>/`，在 `service_verify.py run` 顶层传 `"temporary_files":["verify.py"]`。运行前记录文件摘要，交付时透传完整 service_verify 结果。只清理登记且未变化的文件和空目录。
 - `start` 传 `state` 的任务 ID、路线、授权文件及授权摘要，另传 `evidence.requirement_reviewing` 实际复核结论。`authorization_scope.side_effects` 可选声明允许的副作用枚举（`build`、`service_start`、`db_write`、`ddl`、`readonly_only`，缺省沿用默认授权；`readonly_only` 与启服/写库/DDL 互斥，执行器与 `finish` 前置拦截越权副作用）。默认需求版本 1，风险 high，自动采集基线和具体计划路径。后续用返回的 `generation`，`--full-rules` 可取规则全文。
 - 新 L2（含 `init`）须在 `state.verification_goal` 选 `business`（另填非空唯一 `acceptance_ids`）、`probe`（仅启服）或 `artifact`（仅文件）。更改目标或编号须随重新授权递增版本。已有检查点沿用原流程。
 - `review` 同批传测试变更布尔值、实现和审查。`implementing.build` 复用原命令、退出码和错误数，确实无需构建时填 `{"not_applicable":"原因"}`。审查须 `quality=passed` 且 `basis` 覆盖全部变更，改测试时附 `test_preparation` 和 `test_reviewing`。普通任务自审和自动验收，高风险用 `independent` 并分别填不同的 `executor` 和 `source`（执行者与结果出处）。

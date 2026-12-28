@@ -7,7 +7,7 @@ from pathlib import Path
 from . import common, manifest
 
 PROFILE_KEYS = {
-    "config_digests", "schema_version", "stack", "commands", "config_sources", "ports", "ready_url",
+    "startup_project", "config_digests", "schema_version", "stack", "commands", "config_sources", "ports", "ready_url",
     "detection_hints", "auth_hint", "updated_at", "verified_at", "notes",
 }
 COMMAND_KEYS = {"build", "test", "start", "healthcheck"}
@@ -65,6 +65,8 @@ def validate_profile(data):
         for key, val in cmds.items():
             if not isinstance(val, str) or not val.strip():
                 common.bad("INVALID_PROFILE", f"profile.commands.{key} 必须是非空字符串")
+    if "startup_project" in data:
+        common.relative(data["startup_project"])
     if "config_sources" in data:
         sources = data["config_sources"]
         if not isinstance(sources, list):
@@ -91,6 +93,13 @@ def validate_profile(data):
     return data
 
 
+def source_digests(project, data):
+    sources = list(data.get("config_sources", []))
+    if data.get("startup_project"):
+        sources.append(data["startup_project"])
+    return {rel: manifest.digest_file(project, rel) for rel in sources}
+
+
 def read_profile(project: Path):
     """只读加载项目画像并核对引用的配置文件是否仍存在。"""
     path = profile_path(project, create_dir=False)
@@ -107,14 +116,17 @@ def read_profile(project: Path):
     saved = data.get("config_digests", {})
     if not isinstance(saved, dict):
         common.bad("INVALID_PROFILE", "配置摘要无效")
-    current = {rel: manifest.digest_file(project, rel) for rel in data.get("config_sources", [])}
+    current = source_digests(project, data)
     missing = [rel for rel, value in current.items() if value is None]
-    changed = [rel for rel, value in current.items() if value and saved.get(rel) != value]
+    unverified = [rel for rel, value in current.items() if value and not saved.get(rel)]
+    changed = [rel for rel, value in current.items() if value and saved.get(rel) and saved[rel] != value]
+    stale = bool(missing or changed or unverified)
     return {
         "present": True,
-        "stale": bool(missing or changed),
+        "stale": stale,
+        "unverified_configs": unverified,
         "changed_configs": changed,
-        "recheck": ["ports", "ready_url", "commands"] if missing or changed else [],
+        "recheck": ["ports", "ready_url", "commands"] if stale else [],
         "missing_configs": missing,
         "profile": data,
     }
@@ -133,7 +145,7 @@ def write_profile(project: Path, request):
     data["updated_at"] = now
     data.setdefault("verified_at", now)
     validate_profile(data)
-    data["config_digests"] = {rel: manifest.digest_file(project, rel) for rel in data.get("config_sources", [])}
+    data["config_digests"] = source_digests(project, data)
     folder = _lxl_dir(project, create=True)
     path = folder / "profile.json"
     if path.is_symlink() or (path.exists() and not path.is_file()):

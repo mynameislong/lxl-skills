@@ -6,7 +6,7 @@ L1 和普通 L2 由主 Agent 调用测试工具，高风险或风险不明的 L2
 - 读文件和搜代码优先使用宿主原生 `Read`（按行段局部读）、`Grep`、`Glob`；**Windows 下严禁用 Bash 跑 `grep`/`sed`/`cat`/`head`/`ls`/`find`**。
 - 直接用 `python scripts/service_verify.py template --mode l2` 获取最小配置骨架，**禁止逐段通读 `scripts/*.py` 源码**；若服务无 HTTP 物理删除接口（如 POST-RPC 项目需 SQL 清理），直接在 `service_verify.py` 外层配置 `cleanup_cmd`（末行输出 `{"remaining":0}`），嵌套 `http_suite` 自动豁免内层 HTTP 删除契约；也可在 `cleanup_contract` 中使用 `verify_method: "POST"` + `verify_body` 回查。
 - **收尾职责边界**：L2 开发任务（存在 `.lxl-skills/state/<taskId>.md` 检查点）的独立 Verifier 只负责跑通验收并回传结论、`service_verify` 摘要与 `report_sha256`，**严禁调用 `checkpoint.py finish-test`**（由主 Agent 统一调 `checkpoint.py finish` 收尾）；`finish-test` 仅用于无开发检查点的独立 `/lxl-skills test` 任务。
-- 常规功能优先控制在 **15～25 个高覆盖核心用例**（主链路、关键业务规则、代表性反例、持久化/并发核对与清理残留=0），同类 400 参数校验抽代表性反例，禁止穷举拆成几十个强串行依赖用例导致单点失败大面积跳过。
+- 按必验项确定用例，15～25 个仅作参考（主链路、关键业务规则、代表性反例、持久化/并发核对与清理残留=0），同类 400 参数校验抽代表性反例，禁止穷举拆成几十个强串行依赖用例导致单点失败大面积跳过。
 
 只按确认的方案与标准复核，不能凭口述判通过，不能修改实现、断言或标准。按[验证策略](../references/platform-adapters.md)核对环境、命令、数据和副作用。目标不明或不一致禁止探测。授权用例按[接口验收](../references/test-report.md#http-验收)预检、批跑，核实关联业务的实际变化。失败交回修复，重验失败及受影响用例。
 

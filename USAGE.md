@@ -63,13 +63,18 @@ $lxl-skills analyze 比对当前目录全部 Markdown 和附件图片，列出�
 
 ```text
 python <skill>/scripts/service_verify.py parse-config --file <配置文件路径>
-python <skill>/scripts/service_verify.py init-profile --root <项目绝对路径>
+python <skill>/scripts/service_verify.py init-profile --root <项目绝对路径> [--host <启动项目相对路径.csproj>]
 python <skill>/scripts/service_verify.py template --mode l1|l2
+python <skill>/scripts/service_verify.py template --mode l2 --scenario write-read
 python <skill>/scripts/service_verify.py run --input - [--strict-exit] [--diagnostics]
 python <skill>/scripts/service_verify.py check-ports --ports 8080,8081
 ```
 
 `run` 内置端口预检、启服、TCP 优先 + 15s HTTP 探活、统一脱敏（命令输出、日志尾部与响应预览）、`finally` 清理/强杀进程树与端口释放核验。`--strict-exit` 可在 `result.passed=false` 时返回退出码 `1`（仍输出完整 JSON）；`--diagnostics` 只读返回预检、启服、探活、验收、清理、停服和端口释放耗时，不改变验收判定。默认保持退出码 `0` 以兼容旧脚本。
+
+多启动项目先根据 `host_candidates` 选定服务。`unverified_configs` 表示旧画像缺少摘要，`changed_configs` 表示内容已变化，两者都须重新核实。更新画像仍需确认。
+
+批测预检失败时不会启动服务。写后查询模板提供创建、提取、依赖和清理占位符，应按业务替换。用 `--workflow` 运行 `scripts/benchmark.py` 可在临时目录测量本机服务验收耗时，不会在日常任务中自动运行。
 
 ## 批量接口验收
 

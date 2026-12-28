@@ -379,6 +379,10 @@ def normalize_case(case):
     """在启动前合并新旧断言，禁止拼写错误或后写字段悄悄改变验收标准。"""
     if not isinstance(case, dict):
         bad("INVALID_CASE", "用例必须是对象")
+    unsupported = set(case) & {"depends_on", "extract", "extract_secret", "cleanup_contract",
+                               "run_if_passed", "run_if_extracted", "resolves_cleanup", "retry_cleanup"}
+    if unsupported or case.get("mode") in ("dependent", "shared_fixture"):
+        bad("INVALID_CASE", f"顶层 cases 不支持依赖或提取 {sorted(unsupported)}，请使用 http_suite.payload.suite")
     allowed = {"assert_contains", "assert_not_contains", "assert_json", "assert_len", "assert_order", "assert_not_null"}
     unknown = [key for key in case if key.startswith("assert_") and key not in allowed]
     expected = case.get("expected", {})
@@ -407,8 +411,18 @@ def normalize_case(case):
     if not isinstance(case.get("assert_len", {}), dict):
         bad("INVALID_CASE", "长度断言必须为对象")
     for rule in case.get("assert_len", {}).values():
-        if type(rule) is not int and (not isinstance(rule, dict) or not rule or rule.keys() - {"min", "max"}):
-            bad("INVALID_CASE", "长度断言格式无效")
+        if type(rule) is int and rule >= 0:
+            continue
+        if (not isinstance(rule, dict) or not rule or rule.keys() - {"min", "max"}
+                or any(type(v) is not int or v < 0 for v in rule.values())
+                or rule.get("min", 0) > rule.get("max", math.inf)):
+            bad("INVALID_CASE", "长度须为非负整数，min 不得大于 max")
+    order = case.get("assert_order", [])
+    for rule in order if isinstance(order, list) else [order]:
+        if (not isinstance(rule, dict) or not isinstance(rule.get("list"), str)
+                or not isinstance(rule.get("expected"), list)
+                or ("field" in rule and not isinstance(rule["field"], str))):
+            bad("INVALID_CASE", "assert_order 需要 list 路径、expected 数组及可选的 field 字段")
     for status in (expected.get("status"), case.get("expect_status")):
         if status is None:
             continue
@@ -672,19 +686,42 @@ def op_run(args):
             )
             for c in suite_cases
         )
+        if not suite_root:
+            bad("INVALID_INPUT", "http_suite 需要 root 或 cwd")
+        if __package__:
+            from . import http_suite
+        else:
+            import http_suite
+        base_has_writes = False
+        base_has_http_cleanup = False
+        if http_suite_cfg.get("base_suite"):
+            try:
+                base_cases, base_cleanup = http_suite.load_base_suite(
+                    http_suite.project_root(suite_root), http_suite_cfg["base_suite"], external=has_cleanup_cmd)
+            except (http_suite.SuiteError, common.StateError) as exc:
+                raise VerifyError(exc.code, str(exc)) from exc
+            base_has_writes = any(isinstance(c, dict) and http_suite.is_write_case(c) for c in base_cases)
+            base_has_http_cleanup = bool(base_cleanup)
         # 仅当外层配置了 cleanup_cmd，且内层未自配 HTTP cleanup（或显式声明 data_writes=True）时，
         # 才由外层托管嵌套 http_suite 写用例清理并强制核验 remaining=0，避免影响既有“内层 HTTP 清理 + 外层临时文件清理”用法。
-        raw_has_http_cleanup = isinstance(raw_suite.get("cleanup"), list) and bool(raw_suite.get("cleanup"))
+        raw_has_http_cleanup = (isinstance(raw_suite.get("cleanup"), list) and bool(raw_suite.get("cleanup"))) or base_has_http_cleanup
         if has_cleanup_cmd and (not raw_has_http_cleanup or writes):
-            suite_external_cleanup = True
-            if suite_has_writes or bool(http_suite_cfg.get("base_suite")):
+            if suite_has_writes or base_has_writes:
                 writes = True
+            # 只做临时文件清理时，不能代替上轮的数据核零。
+            suite_external_cleanup = writes
         context = evidence.digest([cmd, cwd, ports, ready, writes, spec.get("env"), spec.get("environment_id"),
                                    *[spec.get(k) for k in ("setup_cmd", "verify_cmd", "cleanup_cmd",
                                                           "setup_cwd", "verify_cwd", "cleanup_cwd")]])
         suite_payload["suite"] = dict(raw_suite, _nested_service=True, _service_context=context)
-        if not suite_root:
-            bad("INVALID_INPUT", "http_suite 需要 root 或 cwd")
+        suite_payload["suite"]["_external_cleanup"] = suite_external_cleanup
+        try:
+            http_suite.preflight(http_suite.project_root(suite_root), suite_payload,
+                                 http_suite_cfg.get("base_suite"), http_suite_cfg.get("export_suite"))
+        except (http_suite.SuiteError, common.StateError) as exc:
+            error = VerifyError(exc.code, str(exc))
+            error.recovery = getattr(exc, "recovery", None)
+            raise error from exc
 
     bound_task = spec.get("task_id") or (suite_payload["suite"].get("task_id") if suite_payload else None)
     bound_root = spec.get("root") or suite_root or cwd
@@ -696,6 +733,15 @@ def op_run(args):
             if writes and "db_write" not in allowed:
                 bad("AUTHORIZATION_SCOPE_VIOLATION", "当前任务未授权写入测试数据")
 
+    registered = None
+    if "temporary_files" in spec:
+        if not bound_root or not bound_task:
+            bad("INVALID_INPUT", "登记临时文件需要 root 和 task_id")
+        try:
+            registered = evidence.temporary_files(Path(bound_root).resolve(), bound_task, spec["temporary_files"])
+        except common.StateError as exc:
+            bad(exc.code, str(exc))
+
     # 允许显式收紧整轮预算，默认按原各阶段限额估算，清理始终另计。
     budget = float(spec.get("run_timeout", tcp_timeout + max(1, http_retries) * (http_timeout + retry_interval)
                         + sum(float(x.get("timeout", x.get("timeout_seconds", 20))) for x in spec["cases"])
@@ -703,6 +749,8 @@ def op_run(args):
                         + float(spec.get("verify_timeout", 120)) + 15))
     if any(not math.isfinite(x) or x <= 0 for x in (budget, tcp_timeout, http_timeout, stop_timeout)):
         bad("INVALID_INPUT", "超时必须是有限正数")
+    if http_suite_cfg and budget <= outer_timeout:
+        bad("INVALID_INPUT", "run_timeout 不足以完成嵌套套件及服务启动")
     end = time.monotonic() + budget
 
     def remaining(limit):
@@ -899,7 +947,9 @@ def op_run(args):
                     if diagnostics:
                         verify_started = time.perf_counter()
                     verify_cmd = spec.get("verify_cmd")
-                    if verify_cmd:
+                    if verify_cmd and (not http_suite_cfg or (
+                            result["http_suite"].get("ok")
+                            and (result["http_suite"].get("result") or {}).get("result") == "passed")):
                         vres = _run_aux_cmd(verify_cmd, cwd=spec.get("verify_cwd") or cwd,
                                             timeout=remaining(spec.get("verify_timeout", 120.0)),
                                             redact_secrets=redact_secrets)
@@ -990,6 +1040,8 @@ def op_run(args):
                 result["service_out_tail"] = redact_text(_tail_file(out_log, log_tail_lines), redact_secrets)
                 result["service_err_tail"] = redact_text(_tail_file(err_log, log_tail_lines), redact_secrets)
 
+    if registered:
+        result["temporary_evidence"] = {"task": bound_task, "files": registered}
     # 纯探活仍可成功，调用者可单独识别业务验证是否实际执行。
     result["verification_sources"] = [key for key in ("cases", "http_suite", "verify_cmd") if result[key]]
     result["passed"] = (
@@ -998,9 +1050,18 @@ def op_run(args):
         and result["ports_released"]
     )
     if http_suite_cfg:
+        nested = (result.get("http_suite") or {}).get("result") or {}
+        deferred = nested.pop("_deferred_export", None)
+        root = Path(suite_root).resolve()
+        publish = None
+        if deferred and result["passed"]:
+            def publish():
+                return http_suite.write_export(root, http_suite_cfg["export_suite"], deferred)
+        elif deferred:
+            nested["export_skipped"] = "外层验收未通过，保留原套件"
         try:
-            evidence.finalize_service(Path(suite_root).resolve(), suite_payload["suite"], result)
-        except (common.StateError, OSError) as exc:
+            evidence.finalize_service(root, suite_payload["suite"], result, publish)
+        except (common.StateError, http_suite.SuiteError, OSError) as exc:
             result["passed"] = False
             result["failures"].append(f"服务验收记录未确认：{exc}")
     if diagnostics:
@@ -1011,7 +1072,7 @@ def op_run(args):
 
 def op_template(args):
     if args.mode == "l2":
-        return {
+        result = {
             "mode": "l2",
             "template": {
                 "cmd": ["<启动命令>", "<入口参数>"],
@@ -1059,6 +1120,24 @@ def op_template(args):
                 "纯 HTTP 清理除 RESTful GET 回查外，也支持 body 传 {{case.id}} 与 cleanup_contract.verify_method='POST' + verify_body",
             ],
         }
+        if getattr(args, "scenario", None) == "write-read":
+            spec = result["template"]
+            spec["data_writes"] = True
+            spec["cleanup_cmd"] = ["<本任务清理并实测核零的命令>"]
+            suite = spec["http_suite"]["payload"]["suite"]
+            suite["cases"] = [
+                dict(id="create", acceptance_id="AC-01", name="创建本任务记录", mode="write_isolated",
+                     method="POST", path="/api/items", headers={"Content-Type": "application/json"},
+                     body={"code": "<本任务唯一编号>"}, extract={"id": "data.id"},
+                     expected={"status": 200, "json_equals": {"ok": True}}),
+                dict(id="lookup", acceptance_id="AC-02", name="按创建结果查询", mode="dependent",
+                     method="GET", path="/api/items/{{create.id}}", depends_on=["create"],
+                     expected={"status": 200, "json_equals": {"data.code": "<本任务唯一编号>"}}),
+            ]
+            result["notes"].insert(0, "按已确认场景替换占位符和断言。同一编号的查询也要明确 depends_on。")
+        return result
+    if getattr(args, "scenario", None) == "write-read":
+        bad("INVALID_INPUT", "写后查询模板请使用 --mode l2")
     return {
         "mode": "l1",
         "template": {
@@ -1129,6 +1208,12 @@ def op_init_profile(args):
     appsettings = sorted(p for p in files if p.name.lower() == "appsettings.json")
     launch_settings = sorted(p for p in files if p.name.lower() == "launchsettings.json")
 
+    requested = getattr(args, "host", None)
+    if requested:
+        requested = requested.replace("\\", "/").removeprefix("./")
+    if requested and not csprojs:
+        bad("INVALID_INPUT", "未找到指定启动项目")
+    hosts = {}
     commands = {}
     notes = []
     ports = []
@@ -1139,17 +1224,27 @@ def op_init_profile(args):
         stack = "dotnet"
         build_target = slns[0].relative_to(root).as_posix() if slns else csprojs[0].relative_to(root).as_posix()
         commands["build"] = f"dotnet build {build_target} --nologo -v q -clp:Summary;ErrorsOnly"
-        host_proj = None
         for proj in csprojs:
             try:
                 xml = proj.read_text(encoding="utf-8-sig", errors="replace")
             except OSError:
                 continue
             if "Microsoft.NET.Sdk.Web" in xml or (proj.parent / "appsettings.json").is_file():
-                host_proj = (proj, xml)
-                break
-        if host_proj:
-            proj_path, xml = host_proj
+                hosts[proj.relative_to(root).as_posix()] = (proj, xml)
+        if requested and requested not in hosts:
+            bad("INVALID_INPUT", f"请用 --host 指定候选项目：{list(hosts)}")
+        if len(hosts) > 1 and not requested:
+            return {"root": str(root), "host_candidates": list(hosts),
+                    "profile": {"schema_version": 1, "stack": stack},
+                    "hint": "存在多个启动项目，用 --host <项目相对路径.csproj> 指定后再生成画像"}
+        if hosts:
+            proj_path, xml = hosts[requested] if requested else next(iter(hosts.values()))
+            appsettings = [p for p in appsettings if p.parent == proj_path.parent]
+            launch_settings = [p for p in launch_settings if p.parent in
+                               (proj_path.parent, proj_path.parent / "Properties")]
+            if not slns:
+                build_target = proj_path.relative_to(root).as_posix()
+                commands["build"] = f"dotnet build {build_target} --nologo -v q -clp:Summary;ErrorsOnly"
             tfm_m = re.search(r"<TargetFramework>([^<]+)</TargetFramework>", xml)
             asm_m = re.search(r"<AssemblyName>([^<]+)</AssemblyName>", xml)
             tfm = tfm_m.group(1).strip() if tfm_m else "net8.0"
@@ -1220,7 +1315,10 @@ def op_init_profile(args):
         for ls_path in launch_settings[:2]:
             try:
                 ls_data = json.loads(strip_jsonc(ls_path.read_text(encoding="utf-8-sig")))
+                config_sources.append(ls_path.relative_to(root).as_posix())
                 for prof_val in (ls_data.get("profiles") or {}).values():
+                    if isinstance(prof_val, dict) and prof_val.get("commandName") == "IISExpress":
+                        continue
                     if isinstance(prof_val, dict) and isinstance(prof_val.get("applicationUrl"), str):
                         for p in _extract_ports_from_urls(prof_val["applicationUrl"]):
                             if p not in ports:
@@ -1229,6 +1327,8 @@ def op_init_profile(args):
                 continue
 
     profile_draft = {"schema_version": 1, "stack": stack}
+    if hosts:
+        profile_draft["startup_project"] = proj_path.relative_to(root).as_posix()
     if commands:
         profile_draft["commands"] = commands
     if config_sources:
@@ -1267,9 +1367,11 @@ def main():
 
     p_tpl = sub.add_parser("template", help="输出最小可运行验收 JSON 模板")
     p_tpl.add_argument("--mode", choices=("l1", "l2"), default="l1")
+    p_tpl.add_argument("--scenario", choices=("write-read",), help="L2 写后查询及外层核零模板")
 
     p_init = sub.add_parser("init-profile", help="只读探测项目环境并生成脱敏 profile.json 草案")
     p_init.add_argument("--root", required=True)
+    p_init.add_argument("--host", help="多启动项目时指定候选 .csproj 相对路径")
 
     args = parser.parse_args()
     result = {
@@ -1289,8 +1391,10 @@ if __name__ == "__main__":
         if _strict_exit and isinstance(_res, dict) and _res.get("passed") is False:
             raise SystemExit(1)
     except VerifyError as exc:
-        print(json.dumps({"ok": False, "error": {"code": exc.code, "message": str(exc)}},
-                         ensure_ascii=True, separators=(",", ":")))
+        error = {"code": exc.code, "message": str(exc)}
+        if getattr(exc, "recovery", None):
+            error["recovery"] = exc.recovery
+        print(json.dumps({"ok": False, "error": error}, ensure_ascii=True, separators=(",", ":")))
         raise SystemExit(2)
     except Exception as exc:
         if os.environ.get("LXL_DEBUG") == "1":

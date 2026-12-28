@@ -6,7 +6,7 @@
 
 需要启停服务并生成 L2 交付报告时，优先在 `scripts/service_verify.py run --input -` 中配置 `http_suite` 字段一站式闭环（`service_verify.py template --mode l2` 可取模板）；目标服务已在运行时可直接执行 `python scripts/http_suite.py --root <项目> --input -` 从标准输入读取 `{"suite":{...}}`。填写 `task_id`、`requirement_revision`、`base_url`、`config_source`、`report`（`.lxl-skills/deliveries/<taskId>.md`）、`cases` 和 `redact`（需脱敏的值），可用 `delivery` 传入开发、审查、修复和清理摘要。超过 8192 字符的响应展示节选，完整正文用于断言。若用例依赖动态 ID 且需穿插数据库核对，优先用 `service_verify.py` 的 `setup_cmd`/`verify_cmd`/`cleanup_cmd` 一次执行并输出逐项证据，避免逐用例落盘 JSON 和串行多轮 `curl`。
 
-至少 3 个 API 用例优先使用 `scripts/http_suite.py` 一次批跑。1～2 个独立请求可直接用已授权的 curl。独立只读用例并发，写入、共享夹具及依赖用例串行。禁止逐用例写文件再逐条执行，**禁止通读 `scripts/*.py` 源码猜字段**（统一用 `service_verify.py template --mode l2` 获取最小骨架）。常规功能控制在 **15～25 个高覆盖核心用例**，同类 400 参数校验选代表性反例，避免把几十个用例串在同一条长 `depends_on` 链上；`http_suite.py` 默认拦截超过 30 个的新编排用例（大型回归请用 `--base-suite`，确需压测或超规批测时显式传 `allow_large_suite: true`）。
+至少 3 个 API 用例优先使用 `scripts/http_suite.py` 一次批跑。1～2 个独立请求可直接用已授权的 curl。独立只读用例并发，写入、共享夹具及依赖用例串行。禁止逐用例写文件再逐条执行，**禁止通读 `scripts/*.py` 源码猜字段**（统一用 `service_verify.py template --mode l2` 获取最小骨架）。按必验项确定用例，15～25 个仅作参考，同类 400 参数校验选代表性反例，避免把几十个用例串在同一条长 `depends_on` 链上；`http_suite.py` 默认拦截超过 30 个的新编排用例（大型回归请用 `--base-suite`，确需压测或超规批测时显式传 `allow_large_suite: true`）。
 
 批量执行前先预检一个代表性请求（写接口验收须含 JSON 写请求预检），核对方法、路径、编码、认证和显式请求头。JSON 对象/数组 `body` 须显式设置 `Content-Type`（如 `application/json`，缺失会在 `validate_suite` 阶段被直接拦截）。读取型预检失败时先修正测试输入，写请求可能已生效时先查询实际状态，不能直接重跑或把请求格式错误判定为业务失败。
 
@@ -25,6 +25,10 @@ skipped: <数量>
 任务、需求版本、时间、环境、适用的 appsettings.json 相对路径、目标核对及差异
 启动命令与运行证据、通过/失败/未验证数及影响
 
+写后查询用 `service_verify.py template --mode l2 --scenario write-read` 生成骨架。按已确认的业务补齐场景和断言。即使用固定编号查询，也要在查询上声明 `depends_on`。顶层轻量 cases 不支持依赖或提取。预检报错时可从 `error.recovery` 获取已核对的上轮版本和报告摘要。修正计划仍须遵守版本和授权规则。
+
+嵌套执行中报告暂记 pending。接口结论保留在内层 result，最终以外层 passed 和报告为准。外层清理或资源释放失败先查 status。增量导出仅可另存，完整套件须全量验收后更新。标有 requires_external_cleanup 的套件复用时必须重新配置并授权外层核零。
+
 ## 用例编号和功能
 - 稳定验收标准编号（如 AC-01）、前置数据及真实来源
 - 请求示例（实际方法、路径、参数、显式设置的请求头、请求体，或可复跑命令和输入；不把客户端默认头写成已设置）
@@ -39,11 +43,11 @@ skipped: <数量>
 
 同一任务或报告的批测、交付互斥，冲突方停止，待对方结束后重新读取最新报告和摘要。发现 `.lxl-skills/deliveries/.suite-*.running` 时，按标记里的 PID、任务、用例与报告确认执行器已退出，核对目标、原始写入和残留；无法确认时保持阻断。经授权清理并记录回查证据后，将对应标记移至归档位置，再全量验收，禁止直接签发旧报告。不要移动活动锁。
 
-清理失败或无法确认是否写入时，`cleanup_pending` 返回逐轮待核实编号；增量、全量及跨需求版本均保留，须先在原目标解决。核实原数据归属并按授权清理后，提交最新 `suite.report_sha256`，在 `cleanup` 中用只读 GET 案例关联 `"resolves_cleanup":"<待核实编号>"`，对原记录的剩余数量断言整数 0 或结果列表 `count: 0`。必须核对查询条件确实覆盖该编号对应的数据，工具无法推断业务归属；同名删除成功不能替代回查。获准重试原无请求体 DELETE 时，在清理用例填 `retry_cleanup` 为待核实编号，提供原完整路径与上轮摘要，之后仍须独立回查。旧报告中未核实的失败或跳过也需回查。
+清理失败或无法确认是否写入时，`cleanup_pending` 返回逐轮待核实编号；增量、全量及跨需求版本均保留，须先在原目标解决。核实原数据归属并按授权清理后，提交最新 `suite.report_sha256`，在 `cleanup` 中用只读 GET 或已登记原契约的只读 POST 案例关联 `"resolves_cleanup":"<待核实编号>"`，对原记录的剩余数量断言整数 0 或结果列表 `count: 0`。必须核对查询条件确实覆盖该编号对应的数据，工具无法推断业务归属；同名删除成功不能替代回查。获准重试原无请求体 DELETE 时，在清理用例填 `retry_cleanup` 为待核实编号，提供原完整路径与上轮摘要，之后仍须独立回查。旧报告中未核实的失败或跳过也需回查。
 
 嵌套 `http_suite.timeout` 至少为 `batch_timeout_seconds + min(30, batch_timeout_seconds) + 15` 秒（默认 345），包含清理及启动、写报告余量。`check-ports` 核实 IPv4 和平台支持的 IPv6 回环 TCP；`unknown` 不视为已释放，其他网卡、UDP 和进程退出另核。交付时额外核实本机 TCP 通配绑定。
 
-从 2.6.15 起，核销用例还须指定 `residual_check`。例如原记录为 `ext-77`，查询 `/items?name=ext-77`，给出 `"residual_check":{"owner":"ext-77","count_path":"remaining"}` 与 `"expected":{"status":200,"json_equals":{"remaining":0}}`。按列表回查则将 `count_path` 换为 `list_path`，对应 `expected.lists` 断言 `count: 0`。标识须完整出现在路径段或查询参数值中；有原清理标识摘要时必须匹配。旧记录没有摘要时须人工核对归属。业务成功码不能代替数量。导出套件不继承核销编号和规则。
+从 2.6.15 起，核销用例还须指定 `residual_check`。例如原记录为 `ext-77`，查询 `/items?name=ext-77`，给出 `"residual_check":{"owner":"ext-77","count_path":"remaining"}` 与 `"expected":{"status":200,"json_equals":{"remaining":0}}`。按列表回查则将 `count_path` 换为 `list_path`，对应 `expected.lists` 断言 `count: 0`。标识须完整出现在路径段、查询参数值或原 POST 查询的 JSON 字段中；有原清理标识摘要时必须匹配。旧记录没有摘要时须人工核对归属。业务成功码不能代替数量。导出套件不继承核销编号和规则。
 
 在 `http_suite.py` 之外涉及写入时，启动者仍须在已授权的 `try/finally` 收尾中查询实际创建结果、核对唯一标识和归属，再按确认方式清理；不得假设失败或超时代表没有写入。
 

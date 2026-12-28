@@ -538,6 +538,10 @@ def validate_plan(suite, *, allow_large=False):
                 covered.update(linked)
             elif "cleanup_contract" in item:
                 bad("CLEANUP_REQUIRED", "清理契约须绑定本轮写入")
+            elif item["method"].upper() == "POST" and "resolves_cleanup" in item:
+                # 原任务的摘要、归属、查询契约和零值断言由 validate_rechecks 继续核对。
+                if item["mode"] != "read_only" or not isinstance(item.get("residual_check"), dict):
+                    bad("INVALID_CASE", "POST 核销须声明只读查询与残留条件")
             elif item["method"].upper() not in ("GET", "HEAD", "OPTIONS"):
                 if item["method"].upper() != "DELETE" or not item.get("retry_cleanup"):
                     bad("CLEANUP_REQUIRED", "独立删除须关联历史残留编号 retry_cleanup")
@@ -1097,6 +1101,8 @@ def validate_rechecks(suite):
             bad("INVALID_CASE", "核销须关联原摘要、待清理编号及只读原记录查询")
         contract = suite["_contracts"].get(key)
         kind = "count_path" if "count_path" in rule else "list_path"
+        if method == "POST" and not contract:
+            bad("INVALID_CASE", "POST 核销须匹配原先登记的查询契约")
         if contract:
             actual_contract = (evidence.digest([case["path"], kind, field]) if method == "GET"
                                else evidence.digest([method, case["path"], case.get("body"), kind, field]))
@@ -1206,7 +1212,7 @@ def markdown_report(suite, results, cleanup_results=None):
         "artifact: test_report",
         f"task_id: {suite.get('task_id', 'null')}",
         f"requirement_revision: {suite.get('requirement_revision', 'null')}",
-        f"result: {overall}",
+        "result: pending" if suite.get("_nested_service") else f"result: {overall}",
         f"passed: {passed}",
         f"failed: {failed}",
         f"skipped: {skipped}",
@@ -1253,17 +1259,12 @@ def markdown_report(suite, results, cleanup_results=None):
                 lines.extend(["### 历次清理记录", "", cleaned_prev, ""])
     elif previous_cleanup:
         lines.extend(["## 清理结果", "", previous_cleanup, ""])
-    elif suite.get("_nested_service") is True and suite.get("_external_cleanup") is True:
-        lines.extend([
-            "## 清理结果",
-            "",
-            "- 已委托外层 `service_verify.py` `cleanup_cmd` 执行物理清理并核验残留为 0（交付受 `service_passed=true` 门禁约束）。",
-            "",
-        ])
     suite["_run"].update(rows=saved_rows, dependencies=dependencies, owners=owners,
                          pending=sorted(pending), contracts=suite["_contracts"], deletions=suite["_deletions"],
                          history=redact(chr(10).join(lines[history_start + 1:]).strip(), all_secrets),
                          delivery=redact(suite.get("delivery", ""), all_secrets))
+    if suite.get("_nested_service"):
+        lines.extend(["", "## 服务验收", "", evidence.WAITING])
     totals = {
         "passed": passed,
         "failed": failed,
@@ -1277,7 +1278,7 @@ def markdown_report(suite, results, cleanup_results=None):
     return redact("\n".join(lines).rstrip() + "\n", all_secrets), totals
 
 
-def preserve_previous_revision(path, suite):
+def preserve_previous_revision(path, suite, *, dry_run=False):
     """重新授权后的全量验收保留旧证据，拒绝覆盖其他任务或未经核实的报告。"""
     raw = path.read_bytes()
     task = suite.get("task_id", "null")
@@ -1293,6 +1294,10 @@ def preserve_previous_revision(path, suite):
             or suite.get("report_sha256") != hashlib.sha256(raw).hexdigest()):
         bad("INVALID_REPORT", "请核实同名报告的任务、需求版本与上轮摘要")
     backup = path.with_suffix(f".r{int(previous)}.md")
+    if dry_run:
+        if common.link(backup) or (backup.exists() and (not backup.is_file() or backup.read_bytes() != raw)):
+            bad("INVALID_REPORT", "历史版本报告已存在且内容不符，请核实归属")
+        return
     try:
         with backup.open("xb") as stream:
             stream.write(raw)
@@ -1308,11 +1313,13 @@ def suite_file_path(root, value, field, allow_missing=False):
     return project_path(root, relative, field, allow_missing=allow_missing)
 
 
-def load_base_suite(root, relative_path):
+def load_base_suite(root, relative_path, *, external=False):
     path = suite_file_path(root, relative_path, "base_suite", allow_missing=False)
     if not path.is_file():
         bad("PATH_NOT_FOUND", f"base_suite 不存在：{relative_path}")
     data = load_input(str(path))
+    if data.get("requires_external_cleanup") and not external:
+        bad("CLEANUP_REQUIRED", "该回归套件依赖外层 cleanup_cmd，须重新授权并配置实测核零")
     if not isinstance(data.get("cases"), list) or not data["cases"]:
         bad("INVALID_SUITE", "base_suite.cases 必须是非空列表")
     cleanup = data.get("cleanup", [])
@@ -1350,8 +1357,7 @@ def sanitize_case_for_export(case, secrets):
     return cleaned
 
 
-def export_sanitized_suite(root, relative_path, suite):
-    path = suite_file_path(root, relative_path, "export_suite", allow_missing=True)
+def sanitized_suite(suite):
     secrets = list(suite.get("redact", [])) + list(suite.get("_runtime_secrets", []))
     exported = {
         "schema_version": 1,
@@ -1360,11 +1366,34 @@ def export_sanitized_suite(root, relative_path, suite):
     }
     if suite.get("cleanup"):
         cleaned = [sanitize_case_for_export(c, secrets) for c in suite["cleanup"]
-                   if "retry_cleanup" not in c]
+                   if "retry_cleanup" not in c and not (
+                       "resolves_cleanup" in c and c["method"].upper() == "POST")]
         if cleaned:
             exported["cleanup"] = cleaned
+    if suite.get("incremental"):
+        exported["incremental"] = True
+    if suite.get("_external_cleanup") and any(is_write_case(c) for c in suite["cases"]):
+        exported["requires_external_cleanup"] = True
+    return exported
+
+
+def write_export(root, relative_path, exported):
+    path = suite_file_path(root, relative_path, "export_suite", allow_missing=True)
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(exported, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if exported.get("incremental"):
+        # 允许显式另存增量，原子独占创建，避免覆盖已有文件且不依赖硬链接权限。
+        try:
+            stream = path.open("xb")
+        except FileExistsError:
+            return None
+        try:
+            with stream:
+                stream.write(raw)
+        except OSError:
+            path.unlink(missing_ok=True)
+            raise
+        return path.relative_to(root).as_posix()
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".suite-", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -1375,12 +1404,12 @@ def export_sanitized_suite(root, relative_path, suite):
     return path.relative_to(root).as_posix()
 
 
-def execute(root, payload, *, details=False, base_suite=None, export_suite=None, diagnostics=False):
-    started = time.perf_counter() if diagnostics else None
+def prepare_input(root, payload, base_suite, export_suite, diagnostics=False):
     if base_suite:
         if not isinstance(payload, dict) or not isinstance(payload.get("suite"), dict):
             bad("INVALID_SUITE", "suite object is required")
-        base_cases, base_cleanup = load_base_suite(root, base_suite)
+        external = payload["suite"].get("_nested_service") is True and payload["suite"].get("_external_cleanup") is True
+        base_cases, base_cleanup = load_base_suite(root, base_suite, external=external)
         merged_suite = dict(payload["suite"])
         current_cases = merged_suite.get("cases", [])
         if not isinstance(current_cases, list):
@@ -1402,6 +1431,22 @@ def execute(root, payload, *, details=False, base_suite=None, export_suite=None,
     suite.pop("_pending", None)
     suite.pop("_prior_sha", None)
     report_path = project_path(root, suite["report"], "report", allow_missing=True)
+    if export_suite:
+        target = suite_file_path(root, export_suite, "export_suite", allow_missing=True)
+        if target.exists() and not target.is_file():
+            bad("INVALID_SUITE_PATH", "导出目标必须是文件")
+    return suite, report_path, prepared
+
+
+def preflight(root, payload, base_suite=None, export_suite=None):
+    """只读预检；正式执行仍会在报告锁内核实可变状态。"""
+    suite, path, _ = prepare_input(root, payload, base_suite, export_suite)
+    check_run(root, suite, path, dry_run=True)
+
+
+def execute(root, payload, *, details=False, base_suite=None, export_suite=None, diagnostics=False):
+    started = time.perf_counter() if diagnostics else None
+    suite, report_path, prepared = prepare_input(root, payload, base_suite, export_suite, diagnostics)
     folder = root / ".lxl-skills" / "deliveries"
     folder.mkdir(parents=True, exist_ok=True)
     try:
@@ -1412,7 +1457,7 @@ def execute(root, payload, *, details=False, base_suite=None, export_suite=None,
         bad(exc.code, str(exc))
 
 
-def prepare_run(root, suite, path):
+def prepare_run(root, suite, path, *, dry_run=False):
     """验收范围按版本冻结。无任务编号的临时套件不得作为正式交付凭证。"""
     task = suite.get("task_id") or path.stem
     revision = suite.get("requirement_revision")
@@ -1447,6 +1492,14 @@ def prepare_run(root, suite, path):
             bad("INVALID_REPORT", "当前报告已变更，不能覆盖或复用")
         if prior["target"] != target and (prior["pending"] or revision == prior["revision"]):
             bad("INVALID_REPORT", "验收目标不符，请先核清原任务")
+        if prior.get("service_pending"):
+            if (prior["target"] != target or prior.get("config_sha256") != config_sha
+                    or not suite.get("_nested_service") or suite.get("incremental")):
+                bad("CLEANUP_PENDING", "外层验收待处理，请核对原服务及资源后在原目标全量重验")
+            if prior.get("external_pending") and not suite.get("_external_cleanup"):
+                bad("CLEANUP_PENDING", "上轮外层清理未核零，须配置原任务的 cleanup_cmd")
+        if prior["target"] == target:
+            suite["_verified_prior"] = dict(task_id=task, previous_revision=prior["revision"], report_sha256=digest)
         legacy = "config_sha256" not in prior
         if (suite.get("incremental") or (prior["pending"] and not legacy)) and (
                 prior.get("config_sha256") != config_sha or prior.get("environment") != environment):
@@ -1454,7 +1507,7 @@ def prepare_run(root, suite, path):
         if revision != prior["revision"]:
             if suite.get("incremental"):
                 bad("INVALID_REPORT", "需求变更须全量重验")
-            preserve_previous_revision(path, suite)
+            preserve_previous_revision(path, suite, dry_run=dry_run)
         elif suite.get("task_id"):
             # 服务级验收绑定整个需求版本。仅重跑内层会遗漏辅助核查和停服结果。
             if prior.get("service_required") and suite.get("_nested_service") is not True:
@@ -1472,8 +1525,10 @@ def prepare_run(root, suite, path):
             elif original.keys() - plan.keys():
                 bad("COVERAGE_MISSING", f"缺失必验项：{sorted(original.keys() - plan.keys())}")
             compare = {x["id"]: case_hash(x, True) for x in suite["cases"]} if legacy else plan
-            if any(original[x] is not None and original[x] != compare[x] for x in original.keys() & plan.keys()):
-                bad("PLAN_CHANGED", "验收标准、路径或断言变化须更新需求版本")
+            changed = sorted(x for x in original.keys() & plan.keys()
+                             if original[x] is not None and original[x] != compare[x])
+            if changed:
+                bad("PLAN_CHANGED", f"用例 {changed} 的依赖、请求或断言变化，恢复原计划或重新确认后升版全量重验")
             plan = {**original, **plan}
         suite.update(_pending=prior["pending"], _owners=prior["owners"], _prior_sha=digest,
                      _previous_cleanup_raw=prior["history"], _contracts=prior["contracts"])
@@ -1481,7 +1536,7 @@ def prepare_run(root, suite, path):
         if path.exists() and b"verification_run: " in path.read_bytes().partition(b"---" + bytes([10]) + b"#")[0][:1024]:
             bad("INVALID_REPORT", "缺少结构化验收记录，禁止回退旧报告")
         if path.exists() and not suite.get("incremental"):
-            preserve_previous_revision(path, suite)
+            preserve_previous_revision(path, suite, dry_run=dry_run)
         if suite.get("incremental"):
             bad("INVALID_REPORT", "缺少可复用的请求和配置摘要，请全量重验")
         if path.exists() and suite.get("task_id"):
@@ -1516,15 +1571,26 @@ def prepare_run(root, suite, path):
     return prior_rows
 
 
-def _execute_locked(root, suite, report_path, marker, details, export_suite, diagnostics, started, prepared):
+def check_run(root, suite, report_path, *, dry_run=False):
     if not isinstance(suite.get("delivery", ""), str):
         bad("INVALID_SUITE", "delivery 必须是 Markdown 文本")
     suite.pop("_previous_dependencies", None)
     suite.pop("_previous_cleanup_raw", None)
     suite.pop("_runtime_secrets", None)
     suite["_contracts"] = {}
-    previous = prepare_run(root, suite, report_path)
-    validate_rechecks(suite)
+    suite.pop("_verified_prior", None)
+    try:
+        previous = prepare_run(root, suite, report_path, dry_run=dry_run)
+        validate_rechecks(suite)
+    except SuiteError as exc:
+        if "_verified_prior" in suite:
+            exc.recovery = suite["_verified_prior"]
+        raise
+    return previous
+
+
+def _execute_locked(root, suite, report_path, marker, details, export_suite, diagnostics, started, prepared):
+    previous = check_run(root, suite, report_path)
     validated = time.perf_counter() if diagnostics else None
     executable = curl_executable()
     # 标记不包含请求内容；成功写入新结论后才清除，强杀或磁盘故障时拒绝沿用旧通过证据。
@@ -1559,6 +1625,9 @@ def _execute_locked(root, suite, report_path, marker, details, export_suite, dia
         if record["binding"] != evidence.binding(root, record["task"]):
             bad("STALE_GENERATION", "执行期间检查点发生变化，需核实本轮写入")
         record.update(sha256=hashlib.sha256(raw).hexdigest(), result=totals["result"])
+        if record["service_required"]:
+            record.update(result="pending", service_pending=True,
+                          external_pending=bool(suite.get("_external_cleanup") and record["has_writes"]))
         os.replace(name, report_path)
         evidence.write(root, record)
         marker.unlink()
@@ -1584,11 +1653,18 @@ def _execute_locked(root, suite, report_path, marker, details, export_suite, dia
             if details or item["result"] != "passed"
         ]
     if export_suite:
-        if totals["result"] == "passed":
-            response["exported_suite"] = export_sanitized_suite(root, export_suite, suite)
-        else:
-            response["exported_suite"] = None
+        response["exported_suite"] = None
+        if totals["result"] != "passed":
             response["export_skipped"] = "仅在全部通过时导出套件"
+        elif suite.get("incremental") and suite_file_path(root, export_suite, "export_suite", True).exists():
+            response["export_skipped"] = "增量重验保留原套件，请另存或全量验收"
+        elif suite.get("_nested_service"):
+            response["_deferred_export"] = sanitized_suite(suite)
+        else:
+            exported = write_export(root, export_suite, sanitized_suite(suite))
+            response["exported_suite"] = exported
+            if exported is None:
+                response["export_skipped"] = "增量重验保留原套件，请另存或全量验收"
     if diagnostics:
         from collections import Counter
         transport = Counter(row.get("transport", "unavailable") for row in results + cleanup_results)
@@ -1645,8 +1721,10 @@ if __name__ == "__main__":
         print(json.dumps({"ok": True, "result": main()}, ensure_ascii=True,
                          separators=(",", ":")))
     except SuiteError as exc:
-        print(json.dumps({"ok": False, "error": {"code": exc.code, "message": str(exc)}},
-                         ensure_ascii=True, separators=(",", ":")))
+        error = {"code": exc.code, "message": str(exc)}
+        if getattr(exc, "recovery", None):
+            error["recovery"] = exc.recovery
+        print(json.dumps({"ok": False, "error": error}, ensure_ascii=True, separators=(",", ":")))
         raise SystemExit(2)
     except Exception:
         if os.environ.get("LXL_DEBUG") == "1":

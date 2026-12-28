@@ -59,7 +59,7 @@ metadata:
 1. **原生只读工具优先**：读文件和搜代码优先用宿主原生 `Read`、`Grep`、`Glob`，缺少时用 `rg` 或平台等价只读工具，**严禁用 Bash 跑 `grep`/`ls`/`cat`/`head`**（Windows 子进程启动开销大）。无依赖的只读检查优先批量提交并跨阶段复用已核实路径与结论。
 2. **复用内置脚手架，禁手写大脚本**：
    - 解析含 BOM/行尾 `//` 注释的配置文件（如 `appsettings.json`）：统一用 `python scripts/service_verify.py parse-config --file <路径>`（或原生 `Read` 局部看；Windows 无 `python` 3.11+ 时用 `py -3.11`），勿手写 `re.sub` 正则。
-   - 一键启服验收与端口释放：优先用 `python scripts/service_verify.py run --input -`（可加 `--strict-exit` 让失败返回退出码 1；`template --mode l1|l2` 可取最小模板；内置统一脱敏、TCP 优先 + 15s HTTP 探活 + `finally` 清理/强杀进程树/端口核验），不要拆成多轮独立启停或手写大段启停脚本。
+   - 一键启服验收与端口释放：优先用 `python scripts/service_verify.py run --input -`（可加 `--strict-exit` 让失败返回退出码 1；`template --mode l1|l2` 取模板，写后查询用 `--mode l2 --scenario write-read`；内置统一脱敏、TCP 优先 + 15s HTTP 探活 + `finally` 清理/强杀进程树/端口核验），不要拆成多轮独立启停或手写大段启停脚本。
    - 探测项目画像草案：`python scripts/service_verify.py init-profile --root <项目>`（只读）。
 3. **单次完整构建**：禁止用 `| tail -N` 截断构建错误/汇总导致重复构建（如 `.NET` 用 `dotnet build <目标> --nologo -v q -clp:Summary;ErrorsOnly`）。
 4. **零无效重试**：工具失败先查根因，连续两轮无新依据即汇总缺口；严禁 `sleep` 轮询或空转等待。

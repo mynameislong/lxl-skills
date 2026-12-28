@@ -312,7 +312,7 @@ def input_json(empty=False):
 def op_status(args):
     project = common.root(args.root)
     folder = common.directory(project)
-    runs = audit.incomplete_runs(project)
+    runs = audit.incomplete_runs(project, args.task_id)
     if args.task_id:
         matching = [r for r in runs if r.get("task") == args.task_id]
         if matching and not common.state_path(folder, args.task_id).exists():
@@ -324,6 +324,7 @@ def op_status(args):
         return {**summary(data, digest), "verification_runs": matching, "facts": facts}
     # 未指定 task_id 时，只读扫描状态目录返回多任务与残留锁总览。
     tasks = []
+    settled = []
     locks = []
     if folder.exists():
         for item in sorted(folder.iterdir(), key=lambda p: p.name):
@@ -344,6 +345,9 @@ def op_status(args):
             try:
                 raw = item.read_bytes()
                 data, kind, _ = parse(raw, task_id, project, folder)
+                if data["status"] == "cancelled" and flow.next_action(data) == "结束":
+                    settled.append(task_id)
+                    continue
                 tasks.append({
                     "task_id": data["task_id"],
                     "format": kind,
@@ -383,6 +387,7 @@ def op_status(args):
         "status": "verification_pending" if runs else ("active_tasks" if tasks else "no_active_task"),
         "verification": runs,
         "count": len(tasks),
+        "settled_cancelled": settled,
         "tasks": tasks,
         "locks": locks,
         "profile": profile_info,
@@ -830,7 +835,9 @@ def main():
             '"cleanup":"passed","processes":"exited","ports":[8080]}\n'
             "  finish L2 (--root <dir> --task-id demo-1; use report_sha256 if http_suite.py wrote report):\n"
             '    {"expected_generation":4,"evidence":{"verifying":{"result":"passed","review_mode":"automated","summary":"验收通过"}},'
-            '"cleanup":"passed","processes":"exited","ports":[8080],"report":"# 交付报告\\n..."}\n'
+            '"cleanup":"passed","processes":"exited","ports":[8080],'
+            '"business_checks":[{"acceptance_id":"AC-01","expected":"3","actual":"3","source":"实测输出","passed":true}],'
+            '"report":"# 交付报告\\n..."}\n'
         ),
     )
     parser.add_argument("operation", choices=(

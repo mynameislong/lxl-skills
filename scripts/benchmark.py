@@ -4,6 +4,7 @@ import json
 import math
 import socket
 import statistics
+import sys
 import tempfile
 import threading
 import time
@@ -25,10 +26,40 @@ def sample(n, operation):
     return dict(median_ms=round(statistics.median(values), 3), p95_ms=round(values[math.ceil(n*.95)-1], 3))
 
 
+def workflow_sample(root, port, case, samples):
+    """仅开发时使用。覆盖预检、真实启停、嵌套请求、签发与错误恢复。"""
+    (root / "items.json").write_text('{"items":[{"orderNo":"SO-0142"}]}', encoding="utf8")
+    suite = dict(task_id="flow", requirement_revision=1, base_url=f"http://127.0.0.1:{port}",
+                 config_source="appsettings.json", report=".lxl-skills/deliveries/flow.md",
+                 cases=[dict(case, id="order", path="/items.json")])
+    spec = dict(cmd=[sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"],
+                cwd=str(root), ports=[port], http_suite=dict(root=str(root), payload=dict(suite=suite)))
+    path = root / "benchmark.json"
+    args = argparse.Namespace(input=str(path), diagnostics=True)
+    def run():
+        result = service.op_run(args)
+        if not result["passed"] or not result["ports_released"] or result["http_suite"]["result"]["passed"] != 1:
+            raise RuntimeError(result["failures"])
+    path.write_text(json.dumps(spec), encoding="utf8")
+    normal = sample(samples, run)
+    suite["incremental"] = True  # 故意缺少上一轮摘要
+    path.write_text(json.dumps(spec), encoding="utf8")
+    def reject():
+        try:
+            service.op_run(args)
+        except service.VerifyError as exc:
+            if exc.code == "INVALID_REPORT":
+                return
+            raise
+        raise RuntimeError("无效计划未在启动前拦截")
+    return dict(normal=normal, invalid_plan=sample(samples, reject))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--samples", type=int, default=20)
     parser.add_argument("--gate", action="store_true")
+    parser.add_argument("--workflow", action="store_true", help="另测完整服务验收与错误计划拦截")
     n = (args := parser.parse_args()).samples
     if n < 1 or (args.gate and n < 20):
         parser.error("门槛模式至少采样 20 次")
@@ -97,6 +128,8 @@ def main():
             thread.join(5)
         if thread.is_alive() or not service.inspect_port(server.server_port)["released"]:
             raise RuntimeError("回环服务未完整回收")
+        if args.workflow:
+            result["workflow"] = workflow_sample(root, ports[0], case, n)
         print(json.dumps(result))
         if args.gate and (result["chain"]["p95_ms"] >= 100 or result["ports"]["p95_ms"] >= 20):
             raise SystemExit(1)

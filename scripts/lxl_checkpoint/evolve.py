@@ -5,6 +5,7 @@ import json
 import os
 import re
 import tempfile
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -161,7 +162,8 @@ def _parse_suite_draft(path: Path) -> dict:
     return {
         "id": str(data.get("id") or path.stem),
         "kind": "suite",
-        "risk": "review_medium" if data.get("cleanup") or any(
+        "requires_external_cleanup": data.get("requires_external_cleanup") is True,
+        "risk": "review_medium" if data.get("requires_external_cleanup") or data.get("cleanup") or any(
             not isinstance(c, dict) or c.get("mode") != "read_only" or c.get("method") not in ("GET", "HEAD")
             for c in cases) else "auto_low",
         "module": module,
@@ -223,6 +225,7 @@ def _scan_drafts(project: Path, *, now: datetime | None = None,
                 item["conflict"] = "duplicate_title"
             items.append(item)
 
+    module_ids = {}
     draft_dir = project / ".lxl-skills" / "suites" / "_drafts"
     if draft_dir.exists() and not common.link(draft_dir) and draft_dir.is_dir():
         for p in sorted(draft_dir.glob("*.json"), key=lambda x: x.name):
@@ -230,17 +233,17 @@ def _scan_drafts(project: Path, *, now: datetime | None = None,
                 continue
             try:
                 item = _parse_suite_draft(p)
-            except common.StateError as exc:
+            except (common.StateError, UnicodeError, OSError) as exc:
                 items.append({
                     "id": p.stem,
                     "kind": "suite",
                     "risk": "review_medium",
                     "title": f"损坏草案：{p.name}",
                     "rel_path": p.relative_to(project).as_posix(),
-                    "created_at": datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc).isoformat(timespec="seconds"),
+                    "created_at": now.isoformat(timespec="seconds"),
                     "age_days": 0,
                     "expired": False,
-                    "conflict": exc.code,
+                    "conflict": getattr(exc, "code", "INVALID_DRAFT"),
                     "path": p,
                 })
                 continue
@@ -249,7 +252,10 @@ def _scan_drafts(project: Path, *, now: datetime | None = None,
             age_days = max(0, (now - created).days)
             item["age_days"] = age_days
             item["expired"] = age_days >= EXPIRE_DAYS
-            existing_ids = _load_existing_suite_ids(project, item["module"])
+            module = item["module"]
+            if module not in module_ids:
+                module_ids[module] = _load_existing_suite_ids(project, module)
+            existing_ids = module_ids[module]
             overlap = sorted({
                 c["id"] for c in item["cases"] + item["cleanup"]
                 if isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"] in existing_ids
@@ -323,35 +329,35 @@ def _archive_draft(project: Path, item: dict) -> str:
     return dest.relative_to(project).as_posix()
 
 
-def _merge_suite_item(project: Path, item: dict, *, allow_overwrite: bool = False) -> dict:
-    suites_dir = _ensure_safe_dir(project, ".lxl-skills", "suites", create=True)
-    target = suites_dir / f"{item['module']}.json"
-    with common.lock(suites_dir, f"suite-{item['module']}"):
-        if target.exists():
-            if common.link(target) or not target.is_file():
-                common.bad("UNSAFE_EVOLVE_PATH", str(target))
-            existing = common.loads(target.read_bytes().decode("utf-8"))
-            if (not isinstance(existing, dict) or not isinstance(existing.get("cases"), list)
-                    or not isinstance(existing.get("cleanup", []), list)
-                    or any(not isinstance(c, dict) or not isinstance(c.get("id"), str)
-                           for c in existing.get("cleanup", []))):
-                common.bad("INVALID_SUITE", f"现有套件格式无效：{target.name}")
-        else:
-            existing = {"schema_version": 1, "cases": []}
-            if item.get("config_source"):
-                existing["config_source"] = item["config_source"]
-        if __package__ and "." in __package__:
-            from .. import http_suite
-        else:
-            import http_suite
+def _plan_module(target, items, allow_overwrite):
+    if __package__ and "." in __package__:
+        from .. import http_suite
+    else:
+        import http_suite
+    existing = {"schema_version": 1, "cases": []}
+    if target.exists() or common.link(target):
+        existing = common.loads(common.read_regular(target, "INVALID_SUITE").decode("utf-8"))
+        if not isinstance(existing, dict) or not isinstance(existing.get("cases"), list):
+            common.bad("INVALID_SUITE", f"现有套件格式无效：{target.name}")
+        check_draft_ids(existing["cases"], existing.get("cleanup", []))
+    existing_map = {row["id"]: idx for idx, row in enumerate(existing["cases"])}
+    clean_ids = {row["id"] for row in existing.get("cleanup", [])}
+    seen, results = set(), []
+    for item in items:
+        ids = {c["id"] for c in item["cases"] + item["cleanup"]}
+        if seen & ids:
+            common.bad("SUITE_CONFLICT", f"{target.name} 批内编号冲突：{sorted(seen & ids)}")
+        seen.update(ids)
+        if item.get("config_source"):
+            if existing.get("config_source") and existing["config_source"] != item["config_source"]:
+                common.bad("SUITE_CONFLICT", f"{target.name} 配置来源不同，须先核实所属服务")
+            existing["config_source"] = item["config_source"]
+        if item.get("requires_external_cleanup"):
+            existing["requires_external_cleanup"] = True
         if any("retry_cleanup" in row or "resolves_cleanup" in row for row in item["cleanup"]):
             common.bad("INVALID_DRAFT", "历史核销或重试删除不可合入回归套件")
         if _has_obvious_secret(item):
             common.bad("SECRET_DETECTED", "回归草案未脱敏")
-        existing_map = {
-            c["id"]: i for i, c in enumerate(existing["cases"])
-            if isinstance(c, dict) and isinstance(c.get("id"), str)
-        }
         added = 0
         updated = 0
         for case in item["cases"]:
@@ -367,26 +373,46 @@ def _merge_suite_item(project: Path, item: dict, *, allow_overwrite: bool = Fals
                 added += 1
         if item.get("cleanup"):
             cur_cleanup = existing.setdefault("cleanup", [])
-            clean_ids = {c.get("id") for c in cur_cleanup if isinstance(c, dict)}
             for citem in item["cleanup"]:
                 if not isinstance(citem, dict) or citem.get("id") in clean_ids:
                     common.bad("SUITE_CONFLICT", "清理编号冲突，须先改名并同步依赖")
                 cur_cleanup.append(citem)
                 clean_ids.add(citem.get("id"))
+        results.append(dict(id=item["id"], action="merged_suite", added=added, updated=updated))
+    external = existing.get("requires_external_cleanup") is True
+    try:
+        http_suite.validate_plan(dict(existing, _nested_service=external, _external_cleanup=external), allow_large=True)
+    except http_suite.SuiteError as exc:
+        common.bad(exc.code, str(exc))
+    return json.dumps(existing, ensure_ascii=False, indent=2) + "\n", results
+
+
+def _merge_suites(project, items, *, allow_overwrite=False):
+    """所有模块先预演再按模块原子写入，保持锁顺序一致。"""
+    if not items:
+        return {}
+    folder = _ensure_safe_dir(project, ".lxl-skills", "suites", create=True)
+    groups = {}
+    for item in items:
+        groups.setdefault(folder / (item["module"] + ".json"), []).append(item)
+    results = {}
+    written = []
+    with ExitStack() as locks:
+        plans = {}
+        for target in sorted(groups):
+            locks.enter_context(common.lock(folder, f"suite-{target.stem}"))
+            plans[target] = _plan_module(target, groups[target], allow_overwrite)
         try:
-            http_suite.validate_plan(existing, allow_large=True)
-        except http_suite.SuiteError as exc:
-            common.bad(exc.code, str(exc))
-        _atomic_write_text(suites_dir, target.name, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
-    archived = _archive_draft(project, item)
-    return {
-        "id": item["id"],
-        "action": "merged_suite",
-        "target": target.relative_to(project).as_posix(),
-        "added": added,
-        "updated": updated,
-        "archived": archived,
-    }
+            for target, (text, rows) in plans.items():
+                _atomic_write_text(folder, target.name, text)
+                written.append(target.name)
+                for item, row in zip(groups[target], rows, strict=True):
+                    row.update(target=target.relative_to(project).as_posix(), archived=_archive_draft(project, item))
+                    results[item["id"]] = row
+        except (OSError, common.StateError) as exc:
+            remaining = [item["id"] for item in items if item["id"] not in results]
+            common.bad("MERGE_INCOMPLETE", f"已写入 {written}，尚未归档 {remaining}，请核对后继续：{exc}")
+    return results
 
 
 def _merge_knowledge_item(project: Path, item: dict) -> dict:
@@ -478,6 +504,8 @@ def op_evolve(project: Path, request: dict) -> dict:
                 "cases": cases,
             }
             check_draft_ids(cases, request.get("cleanup", []))
+            if request.get("requires_external_cleanup") is True:
+                payload["requires_external_cleanup"] = True
             if request.get("cleanup"):
                 payload["cleanup"] = request["cleanup"]
             path = _atomic_write_text(folder, f"{module}-{draft_id}.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
@@ -506,13 +534,15 @@ def op_evolve(project: Path, request: dict) -> dict:
 
     if action == "auto-merge-low":
         scan = _scan_drafts(project)
-        results = []
+        candidates = [item for item in scan["items"] if not item["expired"] and item["kind"] == "suite"
+                      and item["risk"] == "auto_low" and not item["conflict"]]
+        if len({item["id"] for item in candidates}) != len(candidates):
+            common.bad("SUITE_CONFLICT", "自动合并草案编号重复")
+        results = list(_merge_suites(project, candidates).values())
         for item in scan["items"]:
             if item["expired"]:
                 archived = _archive_draft(project, item)
                 results.append({"id": item["id"], "action": "archived_expired", "archived": archived})
-            elif item["kind"] == "suite" and item["risk"] == "auto_low" and not item["conflict"]:
-                results.append(_merge_suite_item(project, item, allow_overwrite=False))
         return {"action": "auto-merge-low", "processed": results, "remaining": pending_summary(project)}
 
     if action == "apply":
@@ -549,11 +579,13 @@ def op_evolve(project: Path, request: dict) -> dict:
                 common.bad("USER_CONFIRMATION_REQUIRED", f"合并 {did}（{item['risk']}）需要 user_confirmed=true")
             if item.get("conflict") and item["kind"] == "suite" and (not confirmed or not allow_overwrite):
                 common.bad("SUITE_CONFLICT", f"套件草案 {did} 存在冲突（{item['conflict']}），需 user_confirmed=true 且 allow_overwrite=true")
+        suites = [by_id[did] for did in merge_ids if by_id[did]["kind"] == "suite"]
+        merged = _merge_suites(project, suites, allow_overwrite=confirmed and allow_overwrite)
         processed = []
         for did in merge_ids:
             item = by_id[did]
             if item["kind"] == "suite":
-                processed.append(_merge_suite_item(project, item, allow_overwrite=allow_overwrite))
+                processed.append(merged[did])
             elif item["kind"] == "knowledge":
                 processed.append(_merge_knowledge_item(project, item))
         for did in discard_ids:

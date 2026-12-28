@@ -67,7 +67,8 @@ def reconcile(request, goal=None, scope=None):
         result = nested.get("result") if isinstance(nested, dict) else None
         # 默认精简报告会省略成功用例明细，核对汇总数及最新报告摘要。
         if (not isinstance(result, dict) or nested.get("ok") is not True
-                or result.get("result") != "passed" or result.get("cleanup_pending")
+                or result.get("result") != "passed" or result.get("final_result", "passed") != "passed"
+                or result.get("cleanup_pending")
                 or type(result.get("passed")) is not int or result["passed"] < 1
                 or result.get("failed") != 0 or result.get("skipped") != 0
                 or not result.get("report_sha256")):
@@ -146,7 +147,12 @@ def coverage(data, request, latest):
     return rows
 
 
-def cleanup_evidence(project, task, record):
+def cleanup_evidence(project, task, record, request):
+    registered = request.get("service_verify", {}).get("temporary_evidence")
+    if registered is not None:
+        if not isinstance(registered, dict) or registered.get("task") != task:
+            bad("CLEANUP_PENDING", "临时证据不属于本任务")
+        evidence.temporary_files(project, task, registered.get("files"), cleanup=True)
     if record:
         path = evidence.location(project, task)
         try:
@@ -186,7 +192,7 @@ def deliver(project, data, request):
                                   or remaining.get("revision") != data["requirement_revision"]
                                   or remaining.get("report") != path.relative_to(project).as_posix()):
                     bad("INVALID_REPORT", "重试清理时验收记录不匹配")
-                cleanup_evidence(project, task, remaining)
+                cleanup_evidence(project, task, remaining, request)
                 return str(path)
         latest = evidence.require_latest(project, task, path, data["requirement_revision"], request)
         if (latest and latest.get("has_writes")
@@ -232,5 +238,5 @@ def deliver(project, data, request):
             os.replace(temp, path)
         finally:
             temp.unlink(missing_ok=True)
-        cleanup_evidence(project, task, latest)
+        cleanup_evidence(project, task, latest, request)
     return str(path)
