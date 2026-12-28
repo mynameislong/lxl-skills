@@ -10,7 +10,7 @@
 
 ## Web API 与一键闭环验收
 
-1. **优先用 `scripts/service_verify.py run --input -`**（`template --mode l1|l2` 查看最小模板）：内置端口预检 → 启服（重定向日志，防 Windows Git Bash 句柄挂起）→ **TCP 优先 + 15s 默认 HTTP 探活** → 执行 `setup_cmd`/内置 `cases`（支持 `assert_json`/`assert_len`/`assert_order`/`assert_not_null`）/`http_suite`/`verify_cmd` → `finally` 跑 `cleanup_cmd` + 强杀进程树（Windows `taskkill /T /F`）→ 轮询核实端口释放。严禁拆成“独立启服 + 多轮 curl + 独立停服”或用 3s 短超时轮询慢 Swagger。
+1. **优先用 `scripts/service_verify.py run --input -`**（`template --mode l1|l2` 查看最小模板，支持 `--profile` 自动注入未过期画像）：内置端口预检 → 启服（重定向日志，防 Windows Git Bash 句柄挂起）→ **TCP 优先 + 15s 默认 HTTP 探活** → 执行 `setup_cmd`/内置 `cases`（统一 `expected.*`：`json_equals`/`lists`/`lengths`/`order`/`not_null`/`text_contains`/`text_not_contains`）/`http_suite`/`verify_cmd` → `finally` 跑 `cleanup_cmd` + 强杀进程树（Windows `taskkill /T /F`）→ 轮询核实端口释放。严禁拆成“独立启服 + 多轮 curl + 独立停服”或用 3s 短超时轮询慢 Swagger。
 2. 复用已有实例前须共同核实 PID、启动时间、工作目录、命令行与监听地址，缺一项或查询被拒则不得复用；目标端口已占用时先查归属，禁止覆盖 PID 或重复启服。
 3. 业务断言须核对真实返回字段与持久化结果（HTTP 200 与编译通过不等于业务通过）。L2 多接口报告通过 `service_verify.py` 的 `http_suite` 字段或直接调用 `scripts/http_suite.py` 生成，详见 [测试结果](test-report.md)。
 

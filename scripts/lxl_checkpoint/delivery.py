@@ -6,12 +6,11 @@ import time
 import uuid
 
 from . import evidence
-from .verification import pending_cleanup
 from .common import bad, link, read_regular, remove_empty, report_guard
 from .flow import allowed_side_effects, nonempty
 
-REPORT_VERSION = "2.8.2"
-REPORT_VERSIONS = ("2.6.1", "2.6.2", "2.6.7", "2.6.8", "2.6.9", "2.6.10", "2.6.11", "2.6.12", "2.6.13", "2.6.14", "2.6.15", "2.6.16", "2.7.0", "2.8.0", "2.8.1", REPORT_VERSION)
+REPORT_VERSION = "3.0.0"
+REPORT_VERSIONS = ("2.8.2", REPORT_VERSION)
 
 
 def reconcile(request, goal=None, scope=None):
@@ -153,6 +152,7 @@ def cleanup_evidence(project, task, record, request):
         if not isinstance(registered, dict) or registered.get("task") != task:
             bad("CLEANUP_PENDING", "临时证据不属于本任务")
         evidence.temporary_files(project, task, registered.get("files"), cleanup=True)
+    evidence.clear_service(project, task)
     if record:
         path = evidence.location(project, task)
         try:
@@ -206,13 +206,9 @@ def deliver(project, data, request):
                     "请核实测试报告的归属、通过结果与摘要（同名报告已存在时须由 http_suite.py 生成且传 report_sha256；否则勿提前手写交付文件，直接传 report）")
             if not latest:
                 bad("INVALID_REPORT", "缺少当前验收记录")
-            report = raw.decode("utf-8")
-            try:
-                outstanding = pending_cleanup(report)
-            except ValueError:
-                bad("INVALID_REPORT", "清理记录无法核实")
-            if outstanding:
+            if latest.get("pending"):
                 bad("CLEANUP_PENDING", "存在尚未核实的历史清理项")
+            report = raw.decode("utf-8")
         if not isinstance(report, str) or not report.strip():
             bad("INVALID_REPORT", "缺少综合报告（请传非空 report 字符串，或对已生成的 http_suite.py 报告传 report_sha256）")
         rows = [f"- {r['from'] or '授权'} · {r.get('review_mode') or ''} {r['summary']}" for r in data["stage_evidence"]]

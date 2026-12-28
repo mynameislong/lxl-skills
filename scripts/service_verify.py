@@ -8,6 +8,7 @@ import math
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -21,11 +22,11 @@ from pathlib import Path
 if __package__:
     from .lxl_checkpoint import deadlines, evidence, common
     from .lxl_checkpoint.process_tree import start_service, stop_service, run_managed
-    from .lxl_checkpoint.verification import json_equal, json_path as dot_lookup, list_checks
+    from .lxl_checkpoint.verification import evaluate_expected, json_equal, json_path as dot_lookup, validate_expected
 else:
     from lxl_checkpoint import deadlines, evidence, common
     from lxl_checkpoint.process_tree import start_service, stop_service, run_managed
-    from lxl_checkpoint.verification import json_equal, json_path as dot_lookup, list_checks
+    from lxl_checkpoint.verification import evaluate_expected, json_equal, json_path as dot_lookup, validate_expected
 
 SENSITIVE_KEY_HINTS = (
     "password", "passwd", "pwd", "secret", "token", "apikey", "api_key",
@@ -376,81 +377,27 @@ def _tail_file(path: Path, max_lines: int) -> str:
 
 
 def normalize_case(case):
-    """在启动前合并新旧断言，禁止拼写错误或后写字段悄悄改变验收标准。"""
+    """统一校验顶层轻量用例（3.0.0 仅接受统一 expected.* 断言，移除旧式 expect_status / assert_* 字段）。"""
     if not isinstance(case, dict):
         bad("INVALID_CASE", "用例必须是对象")
     unsupported = set(case) & {"depends_on", "extract", "extract_secret", "cleanup_contract",
                                "run_if_passed", "run_if_extracted", "resolves_cleanup", "retry_cleanup"}
     if unsupported or case.get("mode") in ("dependent", "shared_fixture"):
         bad("INVALID_CASE", f"顶层 cases 不支持依赖或提取 {sorted(unsupported)}，请使用 http_suite.payload.suite")
-    allowed = {"assert_contains", "assert_not_contains", "assert_json", "assert_len", "assert_order", "assert_not_null"}
-    unknown = [key for key in case if key.startswith("assert_") and key not in allowed]
-    expected = case.get("expected", {})
-    if unknown or not isinstance(expected, dict) or expected.keys() - {"status", "text_contains", "empty_body", "json_equals", "lists"}:
-        bad("INVALID_CASE", f"未知或非法断言 {unknown}，文本包含请用 assert_contains")
-    merged = dict(expected)
-    fields = expected.get("json_equals", {})
-    old = case.get("assert_json", {})
-    if not isinstance(fields, dict) or not isinstance(old, dict):
-        bad("INVALID_CASE", "JSON 字段断言必须为对象")
-    for key in fields.keys() & old.keys():
-        if not json_equal(fields[key], old[key]):
-            bad("INVALID_CASE", f"新旧断言冲突：{key}")
-    merged["json_equals"] = {**fields, **old}
-    for key in ("assert_contains", "assert_not_contains", "assert_not_null"):
-        if not isinstance(case.get(key, []), list):
-            bad("INVALID_CASE", f"{key} 必须为列表")
-    if not isinstance(expected.get("text_contains", []), list) or not isinstance(expected.get("lists", {}), dict):
-        bad("INVALID_CASE", "文本或列表断言格式无效")
-    for rule in expected.get("lists", {}).values():
-        if (not isinstance(rule, dict) or not rule or rule.keys() - {"count", "all", "unique"}
-                or ("count" in rule and (type(rule["count"]) is not int or rule["count"] < 0))
-                or ("all" in rule and (not isinstance(rule["all"], dict) or not rule["all"]))
-                or ("unique" in rule and (not isinstance(rule["unique"], str) or not rule["unique"]))):
-            bad("INVALID_CASE", "列表断言格式无效")
-    if not isinstance(case.get("assert_len", {}), dict):
-        bad("INVALID_CASE", "长度断言必须为对象")
-    for rule in case.get("assert_len", {}).values():
-        if type(rule) is int and rule >= 0:
-            continue
-        if (not isinstance(rule, dict) or not rule or rule.keys() - {"min", "max"}
-                or any(type(v) is not int or v < 0 for v in rule.values())
-                or rule.get("min", 0) > rule.get("max", math.inf)):
-            bad("INVALID_CASE", "长度须为非负整数，min 不得大于 max")
-    order = case.get("assert_order", [])
-    for rule in order if isinstance(order, list) else [order]:
-        if (not isinstance(rule, dict) or not isinstance(rule.get("list"), str)
-                or not isinstance(rule.get("expected"), list)
-                or ("field" in rule and not isinstance(rule["field"], str))):
-            bad("INVALID_CASE", "assert_order 需要 list 路径、expected 数组及可选的 field 字段")
-    for status in (expected.get("status"), case.get("expect_status")):
-        if status is None:
-            continue
-        values = status if isinstance(status, list) else [status]
-        if not values or any(type(x) is not int or not 100 <= x <= 599 for x in values):
-            bad("INVALID_CASE", "HTTP 状态断言无效")
-        if "status" in merged:
-            prior = merged["status"]
-            if set(values) != set(prior if isinstance(prior, list) else [prior]):
-                bad("INVALID_CASE", "新旧状态码断言冲突")
-        merged["status"] = status
-    if not merged.get("status"):
-        bad("INVALID_CASE", "业务用例须声明 expected.status 或 expect_status")
-    if not (merged["json_equals"] or merged.get("lists") or merged.get("text_contains")
-            or merged.get("empty_body") is True or any(case.get(k) for k in allowed)):
-        bad("INVALID_CASE", "业务用例缺少业务断言；仅探活请使用 ready")
-    for values in (merged.get("text_contains", []), case.get("assert_contains", []),
-                   case.get("assert_not_contains", []), case.get("assert_not_null", [])):
-        if any(not isinstance(x, str) or not x.strip() for x in values):
-            bad("INVALID_CASE", "文本及字段断言必须为非空字符串")
-    return {key: val for key, val in case.items() if key not in ("assert_json", "expect_status")} | {"expected": merged}
+    legacy = sorted(key for key in case if key == "expect_status" or key.startswith("assert_"))
+    if legacy:
+        bad("INVALID_CASE", f"3.0.0 已统一使用 expected.* 断言，请移除旧字段 {legacy}")
+    expected = case.get("expected")
+    if not isinstance(expected, dict):
+        bad("INVALID_CASE", "业务用例须声明 expected 对象；仅探活请使用 ready")
+    validate_expected(expected, case_id=str(case.get("id") or ""), on_error=lambda msg: bad("INVALID_CASE", msg))
+    return case
 
 
 def _run_case(case: dict, base_url: str | None = None,
               redact_secrets: list[str] | None = None) -> dict:
     case = normalize_case(case)
     cid = str(case.get("id") or "case")
-    # 兼容两套用例格式：旧式 url/expect_status/assert_* 与统一式 path+base_url/expected.*
     url = case.get("url")
     if (not isinstance(url, str) or not url.strip()) and isinstance(case.get("path"), str):
         effective_base = case.get("base_url") or base_url
@@ -467,16 +414,6 @@ def _run_case(case: dict, base_url: str | None = None,
     status, text, err = _http_request(url, method=method, headers=headers, body=body, timeout=timeout)
     elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
 
-    expected = case.get("expected") if isinstance(case.get("expected"), dict) else {}
-    errors = []
-    if err:
-        errors.append(f"请求失败: {redact_text(err, case_secrets)}")
-    expect_status = expected.get("status")
-    if expect_status is not None:
-        allowed = expect_status if isinstance(expect_status, list) else [expect_status]
-        if status not in allowed:
-            errors.append(f"状态码不符: got={status} expect={allowed}")
-
     parsed = None
     if text:
         try:
@@ -484,95 +421,11 @@ def _run_case(case: dict, base_url: str | None = None,
         except json.JSONDecodeError:
             parsed = None
 
-    if expected.get("empty_body") is True and text:
-        errors.append(f"预期空响应体，实际长度={len(text)}")
-
-    assert_json = expected["json_equals"]
-    if assert_json:
-        if parsed is None:
-            errors.append("响应不是有效 JSON，无法执行 assert_json")
-        else:
-            for dot_key, expected_val in assert_json.items():
-                found, actual_val = dot_lookup(parsed, dot_key)
-                if not found:
-                    errors.append(f"缺少字段 {dot_key}")
-                elif not json_equal(actual_val, expected_val):
-                    errors.append(f"字段 {dot_key} 不符: got={actual_val!r} expect={expected_val!r}")
-
-    expected_lists = expected.get("lists") or {}
-    if expected_lists:
-        if parsed is None:
-            errors.append("响应不是有效 JSON，无法执行 expected.lists")
-        else:
-            for list_key, rule in expected_lists.items():
-                for check in list_checks(parsed, list_key, rule):
-                    if not check["passed"]:
-                        errors.append(f"列表 {check['name']} 不符: got={check['actual']!r} expect={check['expected']!r}")
-
-    assert_len = case.get("assert_len") or {}
-    if assert_len:
-        if parsed is None:
-            errors.append("响应不是有效 JSON，无法执行 assert_len")
-        else:
-            for dot_key, rule in assert_len.items():
-                found, actual_val = dot_lookup(parsed, dot_key)
-                if not found or not isinstance(actual_val, (list, dict, str)):
-                    errors.append(f"字段 {dot_key} 缺失或不支持长度校验")
-                    continue
-                actual_len = len(actual_val)
-                if isinstance(rule, int):
-                    if actual_len != rule:
-                        errors.append(f"长度 {dot_key} 不符: got={actual_len} expect={rule}")
-                elif isinstance(rule, dict):
-                    if "min" in rule and actual_len < int(rule["min"]):
-                        errors.append(f"长度 {dot_key} 过小: got={actual_len} min={rule['min']}")
-                    if "max" in rule and actual_len > int(rule["max"]):
-                        errors.append(f"长度 {dot_key} 过大: got={actual_len} max={rule['max']}")
-
-    assert_order = case.get("assert_order")
-    if assert_order:
-        rules = assert_order if isinstance(assert_order, list) else [assert_order]
-        if parsed is None:
-            errors.append("响应不是有效 JSON，无法执行 assert_order")
-        else:
-            for rule in rules:
-                list_key = rule.get("list")
-                field_key = rule.get("field")
-                expected_seq = rule.get("expected")
-                if not isinstance(list_key, str) or not isinstance(expected_seq, list):
-                    errors.append("assert_order 需要 list 字符串和 expected 数组")
-                    continue
-                found, arr = dot_lookup(parsed, list_key)
-                if not found or not isinstance(arr, list):
-                    errors.append(f"顺序校验目标 {list_key} 缺失或非数组")
-                    continue
-                actual_seq = []
-                for item in arr:
-                    if field_key:
-                        _, fv = dot_lookup(item, field_key)
-                        actual_seq.append(fv)
-                    else:
-                        actual_seq.append(item)
-                if not json_equal(actual_seq, expected_seq):
-                    errors.append(f"顺序 {list_key}({field_key or 'item'}) 不符: got={actual_seq!r} expect={expected_seq!r}")
-
-    assert_not_null = case.get("assert_not_null") or []
-    if assert_not_null:
-        if parsed is None:
-            errors.append("响应不是有效 JSON，无法执行 assert_not_null")
-        else:
-            for dot_key in assert_not_null:
-                found, actual_val = dot_lookup(parsed, dot_key)
-                if not found or actual_val is None:
-                    errors.append(f"字段 {dot_key} 缺失或为 null")
-
-    contains_list = list(expected.get("text_contains") or []) + list(case.get("assert_contains") or [])
-    for needle in contains_list:
-        if str(needle) not in text:
-            errors.append(f"响应未包含: {needle}")
-    for needle in case.get("assert_not_contains") or []:
-        if str(needle) in text:
-            errors.append(f"响应意外包含: {needle}")
+    errors = []
+    if err:
+        errors.append(f"请求失败: {redact_text(err, case_secrets)}")
+    _, eval_errors = evaluate_expected(case["expected"], status, text, (parsed is not None, parsed))
+    errors.extend(eval_errors)
 
     selected = {}
     for dot_key in case.get("select") or []:
@@ -617,11 +470,78 @@ def suite_timeout(cfg):
     return timeout
 
 
+def _split_cmd(value):
+    if isinstance(value, list):
+        return [str(x) for x in value]
+    if isinstance(value, str) and value.strip():
+        parts = shlex.split(value, posix=(os.name != "nt"))
+        return [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"') else p for p in parts]
+    return []
+
+
+def _apply_profile_defaults(spec):
+    """仅当项目画像有效且未过期时自动注入缺省启服与配置参数；显式入参优先。"""
+    if __package__:
+        from .lxl_checkpoint import profile as profile_mod
+    else:
+        from lxl_checkpoint import profile as profile_mod
+    http_suite_cfg = spec.get("http_suite") if isinstance(spec.get("http_suite"), dict) else None
+    raw_root = spec.get("root") or (http_suite_cfg.get("root") if http_suite_cfg else None) or spec.get("cwd")
+    if not raw_root:
+        bad("INVALID_INPUT", "使用项目画像需要提供 root 或 cwd")
+    project = Path(raw_root).resolve()
+    info = profile_mod.read_profile(project)
+    if not info.get("present"):
+        bad("PROFILE_NOT_FOUND", "项目画像不存在，请先运行 init-profile 并确认保存")
+    if info.get("stale"):
+        bad("PROFILE_STALE", f"项目画像已过期，请先重新核实并更新（changed={info.get('changed_configs')}, "
+                             f"missing={info.get('missing_configs')}, unverified={info.get('unverified_configs')}）")
+    prof = info["profile"]
+    if not spec.get("cwd"):
+        spec["cwd"] = str(project)
+    if not spec.get("cmd"):
+        start_cmd = _split_cmd((prof.get("commands") or {}).get("start"))
+        if start_cmd:
+            spec["cmd"] = start_cmd
+    if not spec.get("ports") and prof.get("ports"):
+        spec["ports"] = list(prof["ports"])
+    ports = spec.get("ports") or []
+    ready = dict(spec.get("ready") or {})
+    if ports and "tcp_port" not in ready:
+        ready["tcp_port"] = ports[0]
+    if prof.get("ready_url") and "http_url" not in ready:
+        ready["http_url"] = prof["ready_url"]
+    if ready:
+        spec["ready"] = ready
+    sources = prof.get("config_sources") or []
+    default_cfg = next((s for s in sources if "appsettings" in s.lower()), sources[0] if sources else None)
+    if http_suite_cfg is not None:
+        if not http_suite_cfg.get("root"):
+            http_suite_cfg["root"] = str(project)
+        payload = http_suite_cfg.get("payload")
+        if isinstance(payload, dict) and isinstance(payload.get("suite"), dict):
+            suite = payload["suite"]
+            if default_cfg and not suite.get("config_source"):
+                suite["config_source"] = default_cfg
+            if ports and not suite.get("base_url"):
+                suite["base_url"] = f"http://127.0.0.1:{ports[0]}"
+    return {
+        "root": str(project),
+        "startup_project": prof.get("startup_project"),
+        "config_source": default_cfg,
+        "ports": list(ports),
+        "ready_url": ready.get("http_url"),
+    }
+
+
 def op_run(args):
     diagnostics = getattr(args, "diagnostics", False)
     run_started = time.perf_counter() if diagnostics else None
     timing = {} if diagnostics else None
     spec = load_json_input(args.input)
+    profile_applied = None
+    if getattr(args, "profile", False) or spec.get("use_profile") is True:
+        profile_applied = _apply_profile_defaults(spec)
     if not isinstance(spec.get("cases", []), list):
         bad("INVALID_CASE", "cases 必须是数组")
     spec["cases"] = [normalize_case(case) for case in spec.get("cases", [])]
@@ -1040,6 +960,8 @@ def op_run(args):
                 result["service_out_tail"] = redact_text(_tail_file(out_log, log_tail_lines), redact_secrets)
                 result["service_err_tail"] = redact_text(_tail_file(err_log, log_tail_lines), redact_secrets)
 
+    if profile_applied:
+        result["profile_applied"] = profile_applied
     if registered:
         result["temporary_evidence"] = {"task": bound_task, "files": registered}
     # 纯探活仍可成功，调用者可单独识别业务验证是否实际执行。
@@ -1064,6 +986,14 @@ def op_run(args):
         except (common.StateError, http_suite.SuiteError, OSError) as exc:
             result["passed"] = False
             result["failures"].append(f"服务验收记录未确认：{exc}")
+    if bound_task and bound_root:
+        proj = Path(bound_root).resolve()
+        if http_suite_cfg or evidence.binding(proj, bound_task) is not None:
+            try:
+                evidence.save_service(proj, bound_task, result)
+            except (common.StateError, OSError) as exc:
+                result["failures"].append(f"服务验收缓存写入失败：{exc}")
+                result["passed"] = False
     if diagnostics:
         timing["total"] = round((time.perf_counter() - run_started) * 1000, 3)
         result["diagnostics"] = {"timing_ms": timing}
@@ -1162,9 +1092,9 @@ def op_template(args):
                     "expected": {
                         "status": 200,
                         "json_equals": {"page.pageIndex": 1},
+                        "lengths": {"data": {"min": 1}},
+                        "order": {"list": "data", "field": "code", "expected": ["A", "B"]},
                     },
-                    "assert_len": {"data": {"min": 1}},
-                    "assert_order": {"list": "data", "field": "code", "expected": ["A", "B"]},
                 }
             ],
         },
@@ -1364,6 +1294,8 @@ def main():
                        help="验收未通过（result.passed=false）时以退出码 1 结束（仍输出完整 JSON）")
     p_run.add_argument("--diagnostics", action="store_true",
                        help="附加只读阶段耗时，不改变验收判定")
+    p_run.add_argument("--profile", action="store_true",
+                       help="自动从有效且未过期的 .lxl-skills/profile.json 填充缺省启服与配置参数")
 
     p_tpl = sub.add_parser("template", help="输出最小可运行验收 JSON 模板")
     p_tpl.add_argument("--mode", choices=("l1", "l2"), default="l1")

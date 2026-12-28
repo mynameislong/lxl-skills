@@ -27,7 +27,7 @@ skipped: <数量>
 
 写后查询用 `service_verify.py template --mode l2 --scenario write-read` 生成骨架。按已确认的业务补齐场景和断言。即使用固定编号查询，也要在查询上声明 `depends_on`。顶层轻量 cases 不支持依赖或提取。预检报错时可从 `error.recovery` 获取已核对的上轮版本和报告摘要。修正计划仍须遵守版本和授权规则。
 
-嵌套执行中报告暂记 pending。接口结论保留在内层 result，最终以外层 passed 和报告为准。外层清理或资源释放失败先查 status。增量导出仅可另存，完整套件须全量验收后更新。标有 requires_external_cleanup 的套件复用时必须重新配置并授权外层核零。
+嵌套执行中报告暂存于结构化 `.lxl-skills/evidence/`，待外层清理与端口释放确认后一次性单向渲染最终 Markdown 报告。接口结论保留在内层 result，最终以外层 passed 和报告为准。外层清理或资源释放失败先查 status。增量导出仅可另存，完整套件须全量验收后更新。标有 requires_external_cleanup 的套件复用时必须重新配置并授权外层核零。L1 与 L2 用例统一使用 `expected` 对象（`status`/`json_equals`/`text_contains`/`text_not_contains`/`lists`/`lengths`/`order`/`not_null`/`empty_body`），3.0.0 已移除旧式 `expect_status` 与 `assert_*` 字段。
 
 ## 用例编号和功能
 - 稳定验收标准编号（如 AC-01）、前置数据及真实来源

@@ -25,10 +25,10 @@ from urllib.parse import urlsplit, parse_qsl, unquote
 
 if __package__:
     from .lxl_checkpoint import common, evidence, deadlines
-    from .lxl_checkpoint.verification import json_equal, json_path, list_checks, pending_cleanup
+    from .lxl_checkpoint.verification import evaluate_expected, json_equal, json_path, pending_cleanup, validate_expected
 else:
     from lxl_checkpoint import common, evidence, deadlines
-    from lxl_checkpoint.verification import json_equal, json_path, list_checks, pending_cleanup
+    from lxl_checkpoint.verification import evaluate_expected, json_equal, json_path, pending_cleanup, validate_expected
 
 MODES = {"read_only", "write_isolated", "shared_fixture", "dependent"}
 ID = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
@@ -277,33 +277,11 @@ def validate_case(case, known_ids, *, is_cleanup=False, business_ids=None):
         if not isinstance(extract_secret, list) or any(
                 not isinstance(item, str) or item not in declared for item in extract_secret):
             bad("INVALID_CASE", f"Case {case['id']} 的 extract_secret 必须引用已声明的 extract 变量")
+    legacy = sorted(key for key in case if key == "expect_status" or key.startswith("assert_"))
+    if legacy:
+        bad("INVALID_CASE", f"3.0.0 已统一使用 expected.* 断言，请移除旧字段 {legacy}")
     expected = case["expected"]
-    if not isinstance(expected, dict) or expected.keys() - {
-            "status", "exit_code", "text_contains", "json_equals", "lists", "empty_body"}:
-        bad("INVALID_CASE", "预期含未知断言")
-    statuses = expected.get("status")
-    if not isinstance(statuses, list):
-        statuses = [statuses]
-    if not statuses or any(type(code) is not int or not 100 <= code <= 599 for code in statuses):
-        bad("INVALID_CASE", f"{case['id']} 的 expected.status 须为 100～599 的整数或非空整数列表")
-    texts = expected.get("text_contains", [])
-    fields = expected.get("json_equals", {})
-    lists = expected.get("lists", {})
-    if (not isinstance(texts, list) or any(not isinstance(t, str) or not t.strip() for t in texts)
-            or not isinstance(fields, dict) or not isinstance(lists, dict)
-            or any(not isinstance(key, str) or not key.strip() for key in (*fields, *lists))):
-        bad("INVALID_CASE", "请检查业务断言的字段和内容")
-    for rule in lists.values():
-        if (not isinstance(rule, dict) or not rule or rule.keys() - {"count", "all", "unique"}
-                or ("count" in rule and (type(rule["count"]) is not int or rule["count"] < 0))
-                or ("all" in rule and (not isinstance(rule["all"], dict) or not rule["all"]))
-                or ("unique" in rule and (not isinstance(rule["unique"], str) or not rule["unique"].strip()))):
-            bad("INVALID_CASE", "列表断言需要有效的 count、all 或 unique")
-    if "empty_body" in expected:
-        if expected["empty_body"] is not True or type(expected.get("status")) is not int or texts or fields or lists:
-            bad("INVALID_CASE", "空响应契约需要明确状态码和 empty_body=true")
-    elif not (texts or fields or lists):
-        bad("INVALID_CASE", f"{case['id']} 缺少业务断言")
+    validate_expected(expected, case_id=case["id"], allow_exit_code=True, on_error=lambda msg: bad("INVALID_CASE", msg))
     return case
 
 
@@ -645,39 +623,7 @@ def parse_response(body):
 
 def evaluate(case, status, body, exit_code, stderr, parsed_body=None):
     expected = case["expected"]
-    # 业务字段匹配不能掩盖错误响应。未拿到 HTTP 状态时本项也必须失败。
-    expected_status = expected.get("status")
-    statuses = expected_status if isinstance(expected_status, list) else [expected_status]
-    checks = [{"name": "HTTP status", "expected": statuses, "actual": status,
-               "passed": status is not None and status in statuses}]
-    if "text_contains" in expected:
-        values = expected["text_contains"]
-        if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
-            bad("INVALID_CASE", f"Case {case['id']} text_contains must be a string list")
-        for value in values:
-            checks.append({
-                "name": "response contains",
-                "expected": value,
-                "actual": value in body,
-                "passed": value in body,
-            })
-    if expected.get("empty_body"):
-        checks.append(dict(name="响应长度", expected=0, actual=len(body), passed=not body))
-    if "json_equals" in expected or "lists" in expected:
-        values = expected.get("json_equals", {})
-        if not isinstance(values, dict):
-            bad("INVALID_CASE", f"Case {case['id']} json_equals must be an object")
-        parse_ok, parsed = parsed_body or parse_response(body)
-        for expression, expected_value in values.items():
-            found, actual = json_path(parsed, expression) if parse_ok else (False, None)
-            checks.append({
-                "name": f"JSON {expression}",
-                "expected": expected_value,
-                "actual": actual,
-                "passed": found and json_equal(actual, expected_value),
-            })
-        for path, rule in expected.get("lists", {}).items():
-            checks.extend(list_checks(parsed, path, rule))
+    checks, _ = evaluate_expected(expected, status, body, parsed_body)
     if expected.get("exit_code") is not None:
         expected_exit = expected["exit_code"]
         checks.append({
@@ -1212,7 +1158,7 @@ def markdown_report(suite, results, cleanup_results=None):
         "artifact: test_report",
         f"task_id: {suite.get('task_id', 'null')}",
         f"requirement_revision: {suite.get('requirement_revision', 'null')}",
-        "result: pending" if suite.get("_nested_service") else f"result: {overall}",
+        f"result: {overall}",
         f"passed: {passed}",
         f"failed: {failed}",
         f"skipped: {skipped}",
@@ -1263,8 +1209,6 @@ def markdown_report(suite, results, cleanup_results=None):
                          pending=sorted(pending), contracts=suite["_contracts"], deletions=suite["_deletions"],
                          history=redact(chr(10).join(lines[history_start + 1:]).strip(), all_secrets),
                          delivery=redact(suite.get("delivery", ""), all_secrets))
-    if suite.get("_nested_service"):
-        lines.extend(["", "## 服务验收", "", evidence.WAITING])
     totals = {
         "passed": passed,
         "failed": failed,
@@ -1485,10 +1429,11 @@ def prepare_run(root, suite, path, *, dry_run=False):
     if suite.get("incremental") and (not suite.get("task_id") or not revision):
         bad("INVALID_REPORT", "增量重验须指定任务和需求版本")
     if prior:
-        if prior["report"] != suite["report"] or not path.is_file():
+        interrupted_service = bool(prior.get("service_pending") and prior.get("pending_sha256"))
+        if prior["report"] != suite["report"] or (not interrupted_service and not path.is_file()):
             bad("INVALID_REPORT", "任务已绑定报告路径，不能另起同编号报告")
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        if digest != prior["sha256"]:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        if not interrupted_service and digest != prior["sha256"]:
             bad("INVALID_REPORT", "当前报告已变更，不能覆盖或复用")
         if prior["target"] != target and (prior["pending"] or revision == prior["revision"]):
             bad("INVALID_REPORT", "验收目标不符，请先核清原任务")
@@ -1498,7 +1443,7 @@ def prepare_run(root, suite, path, *, dry_run=False):
                 bad("CLEANUP_PENDING", "外层验收待处理，请核对原服务及资源后在原目标全量重验")
             if prior.get("external_pending") and not suite.get("_external_cleanup"):
                 bad("CLEANUP_PENDING", "上轮外层清理未核零，须配置原任务的 cleanup_cmd")
-        if prior["target"] == target:
+        if prior["target"] == target and digest:
             suite["_verified_prior"] = dict(task_id=task, previous_revision=prior["revision"], report_sha256=digest)
         legacy = "config_sha256" not in prior
         if (suite.get("incremental") or (prior["pending"] and not legacy)) and (
@@ -1609,34 +1554,39 @@ def _execute_locked(root, suite, report_path, marker, details, export_suite, dia
     merged.update((row["case_id"], row) for row in results)
     report, totals = markdown_report(suite, list(merged.values()), cleanup_results)
     reported = time.perf_counter() if diagnostics else None
-    # 同目录原子替换，写入失败时仍能读取上轮完整报告。
+    # 嵌套服务模式暂存报告草稿于结构化 evidence，待外层清理与停服确认后一次性单向渲染最终 Markdown。
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=report_path.parent, suffix=".tmp")
-    try:
-        raw = report.encode("utf-8")
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(raw)
-        current = hashlib.sha256(report_path.read_bytes()).hexdigest() if report_path.exists() else None
-        if current != suite.get("_prior_sha") or common.link(report_path):
-            bad("REPORT_CHANGED", "验收期间报告被修改，已保留中断标记")
-        record = suite["_run"]
-        if record["config_sha256"] != evidence.config_digest(root, record["config_source"]):
-            bad("INVALID_REPORT", "执行期间配置变化，请核实本轮写入后全量重验")
-        if record["binding"] != evidence.binding(root, record["task"]):
-            bad("STALE_GENERATION", "执行期间检查点发生变化，需核实本轮写入")
-        record.update(sha256=hashlib.sha256(raw).hexdigest(), result=totals["result"])
-        if record["service_required"]:
-            record.update(result="pending", service_pending=True,
-                          external_pending=bool(suite.get("_external_cleanup") and record["has_writes"]))
-        os.replace(name, report_path)
+    raw = report.encode("utf-8")
+    raw_sha = hashlib.sha256(raw).hexdigest()
+    current = hashlib.sha256(report_path.read_bytes()).hexdigest() if report_path.exists() else None
+    if current != suite.get("_prior_sha") or common.link(report_path):
+        bad("REPORT_CHANGED", "验收期间报告被修改，已保留中断标记")
+    record = suite["_run"]
+    if record["config_sha256"] != evidence.config_digest(root, record["config_source"]):
+        bad("INVALID_REPORT", "执行期间配置变化，请核实本轮写入后全量重验")
+    if record["binding"] != evidence.binding(root, record["task"]):
+        bad("STALE_GENERATION", "执行期间检查点发生变化，需核实本轮写入")
+    if record["service_required"]:
+        record.update(sha256=current, result="pending", service_pending=True,
+                      pending_report=report, pending_sha256=raw_sha,
+                      external_pending=bool(suite.get("_external_cleanup") and record["has_writes"]))
         evidence.write(root, record)
         marker.unlink()
-    finally:
-        Path(name).unlink(missing_ok=True)
+    else:
+        fd, name = tempfile.mkstemp(dir=report_path.parent, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+            record.update(sha256=raw_sha, result=totals["result"])
+            os.replace(name, report_path)
+            evidence.write(root, record)
+            marker.unlink()
+        finally:
+            Path(name).unlink(missing_ok=True)
     written = time.perf_counter() if diagnostics else None
     response = {
         "report": report_path.relative_to(root).as_posix(),
-        "report_sha256": hashlib.sha256(raw).hexdigest(),
+        "report_sha256": raw_sha,
         **totals,
         "cases": [{"id": item["case_id"], "acceptance_id": item.get("acceptance_id"),
                    "result": item["result"], "elapsed_ms": item.get("elapsed_ms"),

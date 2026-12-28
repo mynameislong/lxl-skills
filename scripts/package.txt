@@ -2,7 +2,6 @@ SKILL.md
 LICENSE
 USAGE.md
 CHANGELOG.md
-lxl_skills_v2_0.md
 agents/openai.yaml
 agents/reviewer.md
 agents/verifier.md

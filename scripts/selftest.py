@@ -1317,10 +1317,9 @@ def test_report_version_matches_skill():
         encoding="utf8").split('version: "', 1)[1].split('"', 1)[0]
     assert cp.REPORT_VERSION == version.split("-", 1)[0], (cp.REPORT_VERSION, version)
     root = SCRIPT.resolve().parents[1]
-    title = (root / "lxl_skills_v2_0.md").read_text(encoding="utf8").splitlines()[0]
     changes = (root / "CHANGELOG.md").read_text(encoding="utf8").splitlines()
-    latest = next(line for line in changes if line.startswith("| 2."))
-    assert title.split()[2] == version and latest.split("|")[1].strip() == version
+    latest = next(line for line in changes if line.startswith("| ") and line[2:3].isdigit())
+    assert latest.split("|")[1].strip() == version, (latest, version)
     package = set((root / "scripts/package.txt").read_text(encoding="utf8").splitlines())
     for module in (root / "scripts/lxl_checkpoint").glob("*.py"):
         assert module.relative_to(root).as_posix() in package, module
@@ -1979,16 +1978,14 @@ def test_service_verify_run_and_ports():
                     "id": "get_health",
                     "method": "GET",
                     "url": f"http://127.0.0.1:{port}/health",
-                    "expect_status": 200,
-                    "assert_json": {"ok": True},
+                    "expected": {"status": 200, "json_equals": {"ok": True}},
                 },
                 {
                     "id": "post_sort", "mode": "read_only",
                     "method": "POST",
                     "url": f"http://127.0.0.1:{port}/api/query",
                     "body": {"SortType": 1},
-                    "expect_status": 200,
-                    "assert_json": {"page.totalCount": 2, "sortType": 1},
+                    "expected": {"status": 200, "json_equals": {"page.totalCount": 2, "sortType": 1}},
                     "select": ["sortType"],
                 },
             ],
@@ -2028,8 +2025,7 @@ def test_service_verify_run_and_ports():
             "id": "must_fail",
             "method": "GET",
             "url": f"http://127.0.0.1:{port}/health",
-            "expect_status": 200,
-            "assert_json": {"ok": False},
+            "expected": {"status": 200, "json_equals": {"ok": False}},
         }]
         fail_res = service_verify(["run", "--input", "-"], payload=bad_spec)["result"]
         assert fail_res["passed"] is False
@@ -2137,9 +2133,7 @@ HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
                     "id": "health",
                     "method": "GET",
                     "url": f"http://127.0.0.1:{port}/health",
-                    "expect_status": 200,
-                    "assert_contains": ["ok"],
-                    "expected": {"json_equals": {"ok": 1}, "lists": {"items": {"count": 0}}},
+                    "expected": {"status": 200, "text_contains": ["ok"], "json_equals": {"ok": 1}, "lists": {"items": {"count": 0}}},
                 }],
             }
             marker = project / "running.txt"
@@ -2169,11 +2163,10 @@ HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
             for success in (True, False):
                 if not success:
                     payload["suite"].update(task_id="diag-invalid", report=".lxl-skills/deliveries/diag-invalid.md")
-                    spec["cases"][0]["expected"] = {"json_equals": {"ok": True},
+                    spec["cases"][0]["expected"] = {"status": 200, "text_contains": ["missing-text"],
+                                                    "json_equals": {"ok": True},
                                                     "lists": {"items": {"all": {"code": "MAT-001"}}}}
-                    spec["cases"][0]["assert_contains"] = ["missing-text"]
-                    payload["suite"]["cases"][0]["expected"] = dict(
-                        spec["cases"][0]["expected"], status=200, text_contains=["missing-text"])
+                    payload["suite"]["cases"][0]["expected"] = dict(spec["cases"][0]["expected"])
                 for diag in (False, True):
                     cmd = [sys.executable, "-B", str(SERVICE_SCRIPT), "run", "--input", "-", "--strict-exit"]
                     if diag:
@@ -2263,8 +2256,10 @@ def test_service_verify_assertions_template_and_bridge():
     plan = tpl["http_suite"]["payload"]["suite"]
     http.validate_plan(dict(plan, _nested_service=True, _external_cleanup=True))
     assert plan["cases"][1]["depends_on"] == [plan["cases"][0]["id"]] and tpl["cleanup_cmd"]
-    for patch in [dict(depends_on=["other"]), dict(assert_len={"data": {"min": "1"}}),
-                  dict(assert_len={"data": {"min": 2, "max": 1}}), dict(assert_order=[1])]:
+    for patch in [dict(depends_on=["other"]), dict(expect_status=200), dict(assert_json={"ok": True}),
+                  dict(assert_len={"data": 1}), dict(expected={"status": 200, "lengths": {"data": {"min": "1"}}}),
+                  dict(expected={"status": 200, "lengths": {"data": {"min": 2, "max": 1}}}),
+                  dict(expected={"status": 200, "order": [1]})]:
         spec = dict(tpl1["template"], cases=[dict(tpl1["template"]["cases"][0], **patch)])
         assert service_verify(["run", "--input", "-"], spec, False)["error"]["code"] == "INVALID_CASE"
 
@@ -2325,10 +2320,12 @@ def test_service_verify_assertions_template_and_bridge():
                 "id": "order_check",
                 "method": "GET",
                 "url": f"http://127.0.0.1:{port}/api/list",
-                "expect_status": 200,
-                "assert_len": {"data": 2},
-                "assert_order": {"list": "data", "field": "code", "expected": ["B", "A"]},
-                "assert_not_null": ["ok", "data.0.code"],
+                "expected": {
+                    "status": 200,
+                    "lengths": {"data": 2},
+                    "order": {"list": "data", "field": "code", "expected": ["B", "A"]},
+                    "not_null": ["ok", "data.0.code"],
+                },
             }],
             "http_suite": {
                 "root": str(project),
@@ -2377,7 +2374,7 @@ def test_service_verify_assertions_template_and_bridge():
         assert not (project / ".lxl-skills/state").exists()
         assert Path(fin_res["report"]).resolve() == (project / ".lxl-skills/deliveries/bridge-l2.md").resolve()
 
-        # 4) 验证 assert_order 失败分支被准确捕获
+        # 4) 验证 expected.order 失败分支被准确捕获
         bad_run = service_verify(["run", "--input", "-"], payload={
             "cmd": [sys.executable, "-B", str(srv), str(port)],
             "cwd": str(project),
@@ -2386,8 +2383,10 @@ def test_service_verify_assertions_template_and_bridge():
                 "id": "order_mismatch",
                 "method": "GET",
                 "url": f"http://127.0.0.1:{port}/api/list",
-                "expect_status": 200,
-                "assert_order": {"list": "data", "field": "code", "expected": ["A", "B"]},
+                "expected": {
+                    "status": 200,
+                    "order": {"list": "data", "field": "code", "expected": ["A", "B"]},
+                },
             }],
         })["result"]
         assert bad_run["passed"] is False and bad_run["ports_released"] is True
@@ -2473,7 +2472,7 @@ def test_service_verify_encoding_and_python_env():
                 "python", "-c",
                 "import sys; sys.stdout.buffer.write(b'\\xb3\\xc9\\xb9\\xa6\\xff|' + sys.executable.encode('utf-8'))",
             ],
-            "cases": [{"id": "ok", "method": "GET", "url": f"http://127.0.0.1:{port}/", "expect_status": 200, "assert_json": {"ok": True}}],
+            "cases": [{"id": "ok", "method": "GET", "url": f"http://127.0.0.1:{port}/", "expected": {"status": 200, "json_equals": {"ok": True}}}],
         }
         # 在模拟 Windows 默认 GBK 控制台编码下运行，确认不再因 \\ufffd 报 UnicodeEncodeError。
         gbk_env = {**os.environ, "PYTHONIOENCODING": "gbk"}
@@ -3619,12 +3618,133 @@ def test_post_residual_recheck():
         raise AssertionError(patch)
 
 
+def test_profile_auto_inject_and_auto_finish():
+    import socket
+    from lxl_checkpoint import evidence, profile
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp).resolve()
+        write(project / "appsettings.json", '{"Urls":"http://127.0.0.1:0"}')
+        write(project / "app.py", "print('v1')\n")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        srv = project / "srv.py"
+        write(srv, (
+            "import json, sys\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            "class H(BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def do_GET(self):\n"
+            "        self.send_response(200); self.send_header('Content-Type','application/json'); self.end_headers()\n"
+            "        self.wfile.write(json.dumps({'ok': True, 'items': [1, 2]}).encode())\n"
+            "HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n"
+        ))
+        # 1) 启动 L2-normal 任务并推进至 verifying
+        start = checkpoint(project, "start", payload={
+            "state": {
+                "task_id": "auto-fin-1", "route": "L2", "review_risk": "normal",
+                "verification_goal": "business", "acceptance_ids": ["AC-01"],
+                "authorization_scope": {"files": ["app.py"], "summary": "自动衔接测试"},
+                "authorization_text": "确认按方案执行",
+            },
+            "evidence": {"requirement_reviewing": {"result": "passed", "summary": "需求核对通过"}},
+        })["result"]
+        write(project / "app.py", "print('v2')\n")
+        rev = checkpoint(project, "review", "auto-fin-1", payload={
+            "expected_generation": start["generation"],
+            "test_code_changed": False,
+            "evidence": {
+                "implementing": {"result": "passed", "summary": "完成修改", "build": {"not_applicable": "脚本"}},
+                "reviewing": {"result": "passed", "review_mode": "self", "quality": "passed",
+                              "summary": "自检通过", "basis": ["app.py"]},
+            },
+        })["result"]
+        # 2) 画像不存在时 --profile 应拦截
+        miss = service_verify(["run", "--profile", "--input", "-"], payload={
+            "root": str(project), "task_id": "auto-fin-1", "cases": [],
+        }, expect_ok=False)
+        assert miss["error"]["code"] == "PROFILE_NOT_FOUND", miss
+        # 3) 保存画像并改配置制造过期，--profile 应拦截
+        profile.write_profile(project, {
+            "user_confirmed": True,
+            "profile": {
+                "schema_version": 1, "stack": "python",
+                "commands": {"start": f'"{sys.executable}" -B "{srv}" {port}'},
+                "config_sources": ["appsettings.json"],
+                "ports": [port], "ready_url": f"http://127.0.0.1:{port}/health",
+            },
+        })
+        write(project / "appsettings.json", '{"Urls":"http://127.0.0.1:1"}')
+        stale = service_verify(["run", "--profile", "--input", "-"], payload={
+            "root": str(project), "task_id": "auto-fin-1", "cases": [],
+        }, expect_ok=False)
+        assert stale["error"]["code"] == "PROFILE_STALE", stale
+        # 4) 恢复配置文件并重新确认画像后，极简入参（免写 cmd/ports/ready/base_url/config_source）直接验收
+        write(project / "appsettings.json", '{"Urls":"http://127.0.0.1:0"}')
+        profile.write_profile(project, {
+            "user_confirmed": True,
+            "profile": {
+                "schema_version": 1, "stack": "python",
+                "commands": {"start": f'"{sys.executable}" -B "{srv}" {port}'},
+                "config_sources": ["appsettings.json"],
+                "ports": [port], "ready_url": f"http://127.0.0.1:{port}/health",
+            },
+        })
+        run_res = service_verify(["run", "--profile", "--input", "-"], payload={
+            "root": str(project),
+            "http_suite": {
+                "payload": {
+                    "suite": {
+                        "task_id": "auto-fin-1",
+                        "requirement_revision": 1,
+                        "report": ".lxl-skills/deliveries/auto-fin-1.md",
+                        "cases": [{
+                            "id": "c1", "acceptance_id": "AC-01", "name": "健康与数据",
+                            "mode": "read_only", "method": "GET", "path": "/items",
+                            "expected": {"status": 200, "json_equals": {"ok": True}},
+                        }],
+                    }
+                }
+            },
+        })["result"]
+        assert run_res["passed"] is True and run_res["profile_applied"]["ports"] == [port], run_res
+        assert evidence.service_location(project, "auto-fin-1").is_file()
+        # 5) finish 无需手抄 service_verify / report_sha256 / cleanup / processes / ports
+        fin = checkpoint(project, "finish", "auto-fin-1", payload={
+            "expected_generation": rev["generation"],
+            "evidence": {"verifying": {"result": "passed", "review_mode": "automated", "summary": "自动衔接通过"}},
+        })["result"]
+        assert fin["status"] == "completed" and fin["report"].endswith("auto-fin-1.md"), fin
+        assert not evidence.service_location(project, "auto-fin-1").exists()
+        # 6) 无 L2 检查点的 L1 运行即使传 task_id 也不应残留 .service.json
+        l1_res = service_verify(["run", "--profile", "--input", "-"], payload={
+            "root": str(project), "task_id": "l1-no-state",
+            "cases": [{"id": "c1", "method": "GET", "path": "/items",
+                       "expected": {"status": 200, "json_equals": {"ok": True}}}],
+        })["result"]
+        assert l1_res["passed"] is True and not evidence.service_location(project, "l1-no-state").exists()
+        # 7) http_suite 同样拦截顶层旧字段与非整数 exit_code
+        import http_suite as http
+        for bad_case in (
+            dict(id="c1", acceptance_id="AC-1", name="旧字段", mode="read_only", method="GET", path="/items",
+                 assert_len={"items": 2}, expected={"status": 200, "json_equals": {"ok": True}}),
+            dict(id="c2", acceptance_id="AC-1", name="非法退出码", mode="read_only", method="GET", path="/items",
+                 expected={"status": 200, "exit_code": "0", "json_equals": {"ok": True}}),
+        ):
+            try:
+                http.validate_case(bad_case, set())
+            except http.SuiteError as exc:
+                assert exc.code == "INVALID_CASE", exc
+            else:
+                raise AssertionError(f"应拒绝非法用例：{bad_case}")
+
+
 def main():
     # Windows CI 默认 cp1252，打印中文失败信息会二次崩溃并掩盖真因。
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     tests = [
+        test_profile_auto_inject_and_auto_finish,
         test_temporary_file_ownership,
         test_post_residual_recheck,
         test_external_cleanup_and_post_rpc_cleanup,

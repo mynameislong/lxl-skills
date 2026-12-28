@@ -66,7 +66,7 @@ python <skill>/scripts/service_verify.py parse-config --file <配置文件路径
 python <skill>/scripts/service_verify.py init-profile --root <项目绝对路径> [--host <启动项目相对路径.csproj>]
 python <skill>/scripts/service_verify.py template --mode l1|l2
 python <skill>/scripts/service_verify.py template --mode l2 --scenario write-read
-python <skill>/scripts/service_verify.py run --input - [--strict-exit] [--diagnostics]
+python <skill>/scripts/service_verify.py run --input - [--profile] [--strict-exit] [--diagnostics]
 python <skill>/scripts/service_verify.py check-ports --ports 8080,8081
 ```
 

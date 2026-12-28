@@ -688,6 +688,10 @@ def finish_test(args):
     request = input_json()
     folder = common.directory(project, True)
     state = common.state_path(folder, args.task_id)
+    if not ({"service_verify", "report_sha256", "cleanup", "ports"} & set(request)):
+        saved_sv = audit.load_service(project, args.task_id)
+        if saved_sv and saved_sv.get("binding") is None:
+            request = dict(request, service_verify=saved_sv["result"])
     request = delivery.reconcile(request)
     digest = request.get("report_sha256")
     revision = request.get("requirement_revision", 1)
@@ -733,6 +737,10 @@ def compact_step(args, request, data, scan, path, project, body):
     rules = flow.batch(args, data, request, scan, end)
     if data["status"] != "completed":
         return stage_result(data, save(path, data, body, project), rules)
+    if not ({"service_verify", "report_sha256", "cleanup", "ports"} & set(request)):
+        saved_sv = audit.load_service(project, args.task_id)
+        if saved_sv and saved_sv.get("binding") == audit.binding(project, args.task_id):
+            request = dict(request, service_verify=saved_sv["result"])
     request = delivery.reconcile(request, data.get("verification_goal"), data["authorization_scope"])
     check_cleanup(request)
     validate(data, project, path.parent)
