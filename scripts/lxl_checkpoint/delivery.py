@@ -10,8 +10,8 @@ from .verification import pending_cleanup
 from .common import bad, link, read_regular, remove_empty, report_guard
 from .flow import allowed_side_effects, nonempty
 
-REPORT_VERSION = "2.8.1"
-REPORT_VERSIONS = ("2.6.1", "2.6.2", "2.6.7", "2.6.8", "2.6.9", "2.6.10", "2.6.11", "2.6.12", "2.6.13", "2.6.14", "2.6.15", "2.6.16", "2.7.0", "2.8.0", REPORT_VERSION)
+REPORT_VERSION = "2.8.2"
+REPORT_VERSIONS = ("2.6.1", "2.6.2", "2.6.7", "2.6.8", "2.6.9", "2.6.10", "2.6.11", "2.6.12", "2.6.13", "2.6.14", "2.6.15", "2.6.16", "2.7.0", "2.8.0", "2.8.1", REPORT_VERSION)
 
 
 def reconcile(request, goal=None, scope=None):

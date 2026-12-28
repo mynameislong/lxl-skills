@@ -638,9 +638,11 @@ def op_run(args):
                 not (method == "POST" and case.get("mode") == "read_only")):
             writes = True
     cleanup = spec.get("cleanup_cmd")
-    if writes and not ((isinstance(cleanup, list) and cleanup and str(cleanup[0]).strip())
-                       or (isinstance(cleanup, str) and cleanup.strip())):
-        bad("CLEANUP_REQUIRED", "业务写入须配置 cleanup_cmd 并返回实际残留数量")
+    has_cleanup_cmd = (isinstance(cleanup, list) and bool(cleanup) and bool(str(cleanup[0]).strip())) or (
+        isinstance(cleanup, str) and bool(cleanup.strip())
+    )
+    if writes and not has_cleanup_cmd:
+        bad("CLEANUP_REQUIRED", "业务写入须配置 cleanup_cmd 并返回实际残留数量（末行 JSON {\"remaining\":0}）")
     http_headers = ready.get("http_headers") or {}
     http_body = ready.get("http_body")
     http_expect = ready.get("http_expect_status", [200])
@@ -655,14 +657,32 @@ def op_run(args):
     http_suite_cfg = spec.get("http_suite")
     suite_root = None
     suite_payload = None
+    suite_external_cleanup = False
     if http_suite_cfg:
         outer_timeout = suite_timeout(http_suite_cfg)
         suite_root = http_suite_cfg.get("root") or cwd
         suite_payload = dict(http_suite_cfg["payload"])
+        raw_suite = suite_payload["suite"]
+        suite_cases = raw_suite.get("cases") if isinstance(raw_suite.get("cases"), list) else []
+        suite_has_writes = any(
+            isinstance(c, dict) and (
+                c.get("mode") == "write_isolated"
+                or (str(c.get("method") or "GET").upper() not in ("GET", "HEAD", "OPTIONS")
+                    and not (str(c.get("method") or "GET").upper() == "POST" and c.get("mode") == "read_only"))
+            )
+            for c in suite_cases
+        )
+        # 仅当外层配置了 cleanup_cmd，且内层未自配 HTTP cleanup（或显式声明 data_writes=True）时，
+        # 才由外层托管嵌套 http_suite 写用例清理并强制核验 remaining=0，避免影响既有“内层 HTTP 清理 + 外层临时文件清理”用法。
+        raw_has_http_cleanup = isinstance(raw_suite.get("cleanup"), list) and bool(raw_suite.get("cleanup"))
+        if has_cleanup_cmd and (not raw_has_http_cleanup or writes):
+            suite_external_cleanup = True
+            if suite_has_writes or bool(http_suite_cfg.get("base_suite")):
+                writes = True
         context = evidence.digest([cmd, cwd, ports, ready, writes, spec.get("env"), spec.get("environment_id"),
                                    *[spec.get(k) for k in ("setup_cmd", "verify_cmd", "cleanup_cmd",
                                                           "setup_cwd", "verify_cwd", "cleanup_cwd")]])
-        suite_payload["suite"] = dict(suite_payload["suite"], _nested_service=True, _service_context=context)
+        suite_payload["suite"] = dict(raw_suite, _nested_service=True, _service_context=context)
         if not suite_root:
             bad("INVALID_INPUT", "http_suite 需要 root 或 cwd")
 
@@ -840,7 +860,9 @@ def op_run(args):
                         suite_started = time.perf_counter()
                     if http_suite_cfg:
                         suite_script = Path(__file__).with_name("http_suite.py")
-                        suite_cmd = [sys.executable, "-B", str(suite_script), "--root", str(suite_root), "--input", "-"]
+                        suite_cmd = [sys.executable, "-B", str(suite_script), "--root", str(suite_root), "--input", "-", "--nested-service"]
+                        if suite_external_cleanup:
+                            suite_cmd.append("--external-cleanup")
                         if http_suite_cfg.get("details"):
                             suite_cmd.append("--details")
                         if getattr(args, "diagnostics", False) or http_suite_cfg.get("diagnostics"):
@@ -998,8 +1020,11 @@ def op_template(args):
                 "ready": {
                     "tcp_port": 8080,
                     "http_url": "http://127.0.0.1:8080/api/health",
+                    "http_method": "GET",
+                    "mode": "read_only",
                     "http_timeout": 15,
                 },
+                "data_writes": False,
                 "setup_cmd": None,
                 "http_suite": {
                     "root": "<项目绝对路径>",
@@ -1008,7 +1033,7 @@ def op_template(args):
                             "task_id": "demo-20261221",
                             "requirement_revision": 1,
                             "base_url": "http://127.0.0.1:8080",
-                            "config_source": "appsettings.json",
+                            "config_source": "<HostDir>/appsettings.json",
                             "report": ".lxl-skills/deliveries/demo-20261221.md",
                             "cases": [
                                 {
@@ -1027,6 +1052,12 @@ def op_template(args):
                 "verify_cmd": None,
                 "cleanup_cmd": None,
             },
+            "notes": [
+                "查询型 POST 探活须显式设置 ready.http_method='POST' 与 ready.mode='read_only'",
+                "config_source 须相对 http_suite.root（多项目仓库写 <HostDir>/appsettings.json）",
+                "含写用例且无 HTTP 物理删除接口时，配置外层 cleanup_cmd（末行输出 JSON {\"remaining\":0}）即可托管嵌套 http_suite 清理",
+                "纯 HTTP 清理除 RESTful GET 回查外，也支持 body 传 {{case.id}} 与 cleanup_contract.verify_method='POST' + verify_body",
+            ],
         }
     return {
         "mode": "l1",

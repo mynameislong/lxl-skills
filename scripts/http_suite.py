@@ -465,11 +465,37 @@ def validate_plan(suite, *, allow_large=False):
             validate_case(item, seen_cleanup, is_cleanup=True, business_ids=known)
             if "cleanup_contract" in item:
                 contract = item["cleanup_contract"]
-                if (not isinstance(contract, dict) or set(contract) not in ({"verify_path", "count_path"}, {"verify_path", "list_path"})
-                        or not all(isinstance(x, str) and x.strip() for x in contract.values())
-                        or not contract["verify_path"].startswith("/") or contract["verify_path"].startswith("//")
-                        or "{id}" not in owner_values(contract["verify_path"])):
-                    bad("INVALID_CASE", "清理契约须预先指定含 {id} 的 verify_path 和数量或列表字段")
+                if not isinstance(contract, dict):
+                    bad("INVALID_CASE", "清理契约须为对象")
+                vmethod = str(contract.get("verify_method", "GET")).upper()
+                if vmethod not in ("GET", "POST"):
+                    bad("INVALID_CASE", "清理契约 verify_method 仅支持 GET 或 POST")
+                c_keys = set(contract)
+                if vmethod == "GET":
+                    valid_keys = c_keys in (
+                        {"verify_path", "count_path"},
+                        {"verify_path", "list_path"},
+                        {"verify_path", "verify_method", "count_path"},
+                        {"verify_path", "verify_method", "list_path"},
+                    )
+                    if (not valid_keys
+                            or not all(isinstance(x, str) and x.strip() for x in contract.values())
+                            or not contract["verify_path"].startswith("/") or contract["verify_path"].startswith("//")
+                            or "{id}" not in owner_values(contract["verify_path"])):
+                        bad("INVALID_CASE", "清理契约须预先指定含 {id} 的 verify_path 和数量或列表字段")
+                else:
+                    valid_keys = c_keys in (
+                        {"verify_path", "verify_method", "verify_body", "count_path"},
+                        {"verify_path", "verify_method", "verify_body", "list_path"},
+                    )
+                    field_key = "count_path" if "count_path" in contract else "list_path"
+                    if (not valid_keys
+                            or not isinstance(contract.get("verify_path"), str) or not contract["verify_path"].strip()
+                            or not contract["verify_path"].startswith("/") or contract["verify_path"].startswith("//")
+                            or not isinstance(contract.get(field_key), str) or not contract[field_key].strip()
+                            or ("{id}" not in owner_values(contract["verify_path"])
+                                and "{id}" not in body_owner_values(contract.get("verify_body")))):
+                        bad("INVALID_CASE", "POST 清理契约须指定 verify_path、verify_body（路径或正文含精确 {id}）及数量或列表字段")
             header_rows(item.get("headers"))
             request_body(item)
             timeout = item.get("timeout_seconds", suite.get("timeout_seconds", 15))
@@ -501,10 +527,14 @@ def validate_plan(suite, *, allow_large=False):
                 field = rule.get("count_path", rule.get("list_path"))
                 if field.split(".")[-1].lower() in ("code", "errcode", "status"):
                     bad("INVALID_CASE", "回查字段必须代表剩余数量或列表")
-                refs = template_refs(item["path"])
-                if (len(refs) != 1 or linked != {refs[0][0]}
-                        or "{{" + ".".join(refs[0]) + "}}" not in owner_values(item["path"])):
-                    bad("CLEANUP_REQUIRED", "按原写入提取的唯一标识关联清理路径")
+                path_refs = template_refs(item["path"])
+                body_refs = template_refs(item.get("body"))
+                path_ok = (len(path_refs) == 1 and linked == {path_refs[0][0]}
+                           and "{{" + ".".join(path_refs[0]) + "}}" in owner_values(item["path"]))
+                body_ok = (len(body_refs) == 1 and linked == {body_refs[0][0]}
+                           and "{{" + ".".join(body_refs[0]) + "}}" in body_owner_values(item.get("body")))
+                if not (path_ok or body_ok):
+                    bad("CLEANUP_REQUIRED", "按原写入提取的唯一标识关联清理路径或请求体精确字段（无 HTTP 删除接口时可在 service_verify.py 外层配置 cleanup_cmd）")
                 covered.update(linked)
             elif "cleanup_contract" in item:
                 bad("CLEANUP_REQUIRED", "清理契约须绑定本轮写入")
@@ -514,7 +544,9 @@ def validate_plan(suite, *, allow_large=False):
             seen_cleanup.add(item["id"])
 
     if writes - covered:
-        bad("CLEANUP_REQUIRED", f"缺少写入对应的清理和回查：{sorted(writes - covered)}")
+        if not (suite.get("_nested_service") is True and suite.get("_external_cleanup") is True):
+            bad("CLEANUP_REQUIRED",
+                f"缺少写入对应的清理和回查：{sorted(writes - covered)}（可配置 cleanup + cleanup_contract，或在 service_verify.py 外层配置 cleanup_cmd 托管 SQL 清理）")
     parallel = suite.get("max_parallel", 4)
     if type(parallel) is not int or not 1 <= parallel <= 16:
         bad("INVALID_SUITE", "max_parallel must be 1..16")
@@ -822,15 +854,27 @@ def verify_removal(executable, suite, item, row, owner, deadline, secrets):
     rule = item["cleanup_contract"]
     field = "count_path" if "count_path" in rule else "list_path"
     key = rule[field]
+    vmethod = str(rule.get("verify_method", "GET")).upper()
     path = rule["verify_path"].replace("{id}", owner)
-    row["_contract"] = evidence.digest([path, field, key])
-    if row["result"] != "passed":
-        return
     expected = {"json_equals": {key: 0}} if field == "count_path" else {"lists": {key: {"count": 0}}}
-    probe = dict(id=item["id"], mode="read_only", name="清理回查", method="GET", path=path,
-                 acceptance_id=item["acceptance_id"], headers=item.get("headers"), expected=dict(status=200, **expected))
+    if vmethod == "POST":
+        vbody = replace_id_placeholder(rule["verify_body"], owner)
+        row["_contract"] = evidence.digest([vmethod, path, vbody, field, key])
+        if row["result"] != "passed":
+            return
+        vheaders = dict(item.get("headers") or {})
+        if isinstance(vbody, (dict, list)) and not any(k.lower() == "content-type" for k in vheaders):
+            vheaders["Content-Type"] = "application/json"
+        probe = dict(id=item["id"], mode="read_only", name="清理回查", method="POST", path=path, body=vbody,
+                     acceptance_id=item["acceptance_id"], headers=vheaders, expected=dict(status=200, **expected))
+    else:
+        row["_contract"] = evidence.digest([path, field, key])
+        if row["result"] != "passed":
+            return
+        probe = dict(id=item["id"], mode="read_only", name="清理回查", method="GET", path=path,
+                     acceptance_id=item["acceptance_id"], headers=item.get("headers"), expected=dict(status=200, **expected))
     check = run_case(executable, suite, probe, deadline, secrets)
-    row["checks"].append(dict(name="清理回查 GET " + redact(path, secrets), expected="HTTP 200 且残留为零",
+    row["checks"].append(dict(name=f"清理回查 {vmethod} " + redact(path, secrets), expected="HTTP 200 且残留为零",
                               actual="已核零" if check["result"] == "passed" else "未核零", passed=check["result"] == "passed"))
     if check["result"] != "passed":
         row["result"] = "failed"
@@ -936,8 +980,13 @@ def run_suite(executable, suite):
                     if resolved_item is None:
                         row = skipped_case(item, secret_vals)
                     else:
-                        values = owner_values(resolved_item["path"])
-                        refs = template_refs(item["path"])
+                        values = owner_values(resolved_item["path"]) + body_owner_values(resolved_item.get("body"))
+                        linked_ids = set(item.get("run_if_passed", [])) | {
+                            expr.split(".", 1)[0] for expr in item.get("run_if_extracted", [])
+                        }
+                        path_refs = [r for r in template_refs(item["path"]) if not linked_ids or r[0] in linked_ids]
+                        body_refs = [r for r in template_refs(item.get("body")) if not linked_ids or r[0] in linked_ids]
+                        refs = path_refs if len(path_refs) == 1 else (body_refs if len(body_refs) == 1 else [])
                         owner = str(extracted_store[refs[0][0]][refs[0][1]]) if len(refs) == 1 else None
                         if item.get("cleanup_contract") and (
                                 not owner or owner not in values or not re.fullmatch(r"[\w.-]+", owner)
@@ -985,6 +1034,36 @@ def owner_values(path):
     return [unquote(x) for x in url.path.split("/") if x] + [v for _, v in parse_qsl(url.query) if v]
 
 
+def body_owner_values(value):
+    """收集请求体中的精确标量值（字符串/整数），不拆分子串，防止将相似编号误认成原数据。"""
+    if isinstance(value, bool) or value is None:
+        return []
+    if isinstance(value, (str, int)):
+        return [str(value)]
+    if isinstance(value, list):
+        out = []
+        for item in value:
+            out.extend(body_owner_values(item))
+        return out
+    if isinstance(value, dict):
+        out = []
+        for item in value.values():
+            out.extend(body_owner_values(item))
+        return out
+    return []
+
+
+def replace_id_placeholder(value, owner):
+    """将 {id} 占位符替换为提取到的记录标识，保持其余 JSON 字段与类型不变。"""
+    if isinstance(value, str):
+        return owner if value == "{id}" else value.replace("{id}", owner)
+    if isinstance(value, list):
+        return [replace_id_placeholder(item, owner) for item in value]
+    if isinstance(value, dict):
+        return {k: replace_id_placeholder(v, owner) for k, v in value.items()}
+    return value
+
+
 def validate_rechecks(suite):
     """只有显式关联旧报告的只读零残留断言能销账，重跑同名删除不能替代核实。"""
     for case in suite.get("cleanup", []):
@@ -1007,15 +1086,21 @@ def validate_rechecks(suite):
             bad("INVALID_CASE", "核销须声明 residual_check 和原记录标识")
         owner = rule.get("owner")
         field = rule.get("count_path") or rule.get("list_path")
-        if (not isinstance(owner, str) or not owner or owner not in owner_values(case["path"])
+        method = case["method"].upper()
+        is_get_recheck = method == "GET" and case.get("body") is None and isinstance(owner, str) and owner in owner_values(case["path"])
+        is_post_recheck = (method == "POST" and case.get("body") is not None and isinstance(owner, str)
+                           and (owner in owner_values(case["path"]) or owner in body_owner_values(case.get("body"))))
+        if (not isinstance(owner, str) or not owner or not (is_get_recheck or is_post_recheck)
                 or not isinstance(field, str) or not field or field.split(".")[-1].lower() in {"code", "status", "errcode"}
                 or key not in suite.get("_pending", []) or suite.get("report_sha256") != suite.get("_prior_sha")
-                or case["method"].upper() != "GET" or case["mode"] != "read_only" or case.get("body") is not None):
+                or case["mode"] != "read_only"):
             bad("INVALID_CASE", "核销须关联原摘要、待清理编号及只读原记录查询")
         contract = suite["_contracts"].get(key)
         kind = "count_path" if "count_path" in rule else "list_path"
         if contract:
-            if contract != evidence.digest([case["path"], kind, field]):
+            actual_contract = (evidence.digest([case["path"], kind, field]) if method == "GET"
+                               else evidence.digest([method, case["path"], case.get("body"), kind, field]))
+            if contract != actual_contract:
                 bad("INVALID_CASE", "核销查询或数量字段与原清理契约不符")
         elif field.split(".")[-1] not in ("remaining", "remainingCount", "residualCount") or kind != "count_path":
             bad("INVALID_CASE", "旧记录仅允许明确的剩余数量字段，不能以分页或业务码核销")
@@ -1168,6 +1253,13 @@ def markdown_report(suite, results, cleanup_results=None):
                 lines.extend(["### 历次清理记录", "", cleaned_prev, ""])
     elif previous_cleanup:
         lines.extend(["## 清理结果", "", previous_cleanup, ""])
+    elif suite.get("_nested_service") is True and suite.get("_external_cleanup") is True:
+        lines.extend([
+            "## 清理结果",
+            "",
+            "- 已委托外层 `service_verify.py` `cleanup_cmd` 执行物理清理并核验残留为 0（交付受 `service_passed=true` 门禁约束）。",
+            "",
+        ])
     suite["_run"].update(rows=saved_rows, dependencies=dependencies, owners=owners,
                          pending=sorted(pending), contracts=suite["_contracts"], deletions=suite["_deletions"],
                          history=redact(chr(10).join(lines[history_start + 1:]).strip(), all_secrets),
@@ -1527,9 +1619,22 @@ def main():
     parser.add_argument("--diagnostics", action="store_true", help="附加只读阶段耗时，不改变验收判定")
     parser.add_argument("--base-suite", help="合并运行 .lxl-skills/suites/ 下的基础回归套件")
     parser.add_argument("--export-suite", help="全部通过后导出脱敏回归套件到 .lxl-skills/suites/")
+    parser.add_argument("--nested-service", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--external-cleanup", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     root = project_root(args.root)
     payload = load_input(args.input)
+    # 拒绝从原始 JSON 伪造嵌套服务与外部清理标记，仅接受 service_verify.py 内部参数。
+    if isinstance(payload, dict) and isinstance(payload.get("suite"), dict):
+        suite_obj = dict(payload["suite"])
+        suite_obj.pop("_external_cleanup", None)
+        if args.nested_service:
+            suite_obj["_nested_service"] = True
+            if args.external_cleanup:
+                suite_obj["_external_cleanup"] = True
+        else:
+            suite_obj.pop("_nested_service", None)
+        payload = {**payload, "suite": suite_obj}
     return execute(root, payload, details=args.details,
                    base_suite=args.base_suite, export_suite=args.export_suite,
                    diagnostics=args.diagnostics)

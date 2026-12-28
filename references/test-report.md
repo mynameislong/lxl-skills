@@ -69,7 +69,7 @@ skipped: <数量>
 
 ## 独立 HTTP 验收
 
-使用独立编号，输出 `.lxl-skills/deliveries/<taskId>.md`。整体 `result=passed` 且清理完成后运行 `python scripts/checkpoint.py finish-test --root <项目> --task-id <taskId>`，标准输入给出 `requirement_revision`、执行器返回的 `report_sha256` 和与 `finish` 相同的清理字段。重试沿用原摘要。开发任务由 `finish` 统一收尾。
+仅适用于用户直接发起的独立 `/lxl-skills test` 任务（无 `.lxl-skills/state/<taskId>.md` 开发检查点）：使用独立编号，输出 `.lxl-skills/deliveries/<taskId>.md`，整体 `result=passed` 且清理完成后运行 `python scripts/checkpoint.py finish-test --root <项目> --task-id <taskId>`，标准输入给出 `requirement_revision`、执行器返回的 `report_sha256` 和与 `finish` 相同的清理字段。重试沿用原摘要。**L2 开发任务（含 L2-high 独立 Verifier）严禁调用 `finish-test`，统一由主 Agent 调 `checkpoint.py finish` 收尾。**
 
 `suite.batch_timeout_seconds` 为整批请求预算，默认 300 秒，可填正整数。到期时中断仍在等待的请求，保留已完成结果，剩余用例记为跳过。连续三次解析或连接失败（curl 6、7）后停止派发新请求。独立只读请求有空位即补，依赖和写入用例串行执行。前置失败或跳过时，逐层跳过依赖项。写请求超时先核实实际业务状态，再决定能否重试。
 
@@ -81,5 +81,5 @@ skipped: <数量>
 
 - 正式任务使用稳定的 task_id 和对应报告。首次执行前按确认的方案提交完整必验项；同版本不能从全量计划删项或改变编号、路径、请求体、请求头、模式、依赖和断言。配置内容、可选 `environment_id` 或嵌套启动参数变化时先在原环境核清残留，再全量重验。诊断换独立编号；局部修复用 incremental，换审查轮次需全量复验。改变标准须重新授权、升需求版本并提供上轮摘要。
 - 新轮次的脱敏状态在 `.lxl-skills/evidence/`，报告按最新摘要和检查点核对。不要手工移动、修改记录。旧记录缺摘要时全量刷新。成功签发后只删除当前任务的临时记录和空目录。若报告和状态写入中断，先用 status 查现场；保存原始文件、核对写入归属并清理，经授权恢复匹配的一对上轮记录或归档不一致现场后再全量重验。
-- 写用例须提取本次记录 ID，在 `cleanup` 中用 `run_if_extracted` 或 `run_if_passed` 关联，删除路径使用 `/items/{{create.id}}` 等完整标识。清理后自动 GET 核零，预先绑定 `"cleanup_contract":{"verify_path":"/items?name={id}","count_path":"remaining"}`，列表核实用 list_path。回查按原目标、查询路径、字段和标识逐项核对。无预设契约的历史记录只接受 remaining、remainingCount 或 residualCount，需人工确认业务含义。复合标识或非路径归属不得凭猜测自动销账。
+- 写用例须提取本次记录 ID，在 `cleanup` 中用 `run_if_extracted` 或 `run_if_passed` 关联，清理请求可在路径（如 `/items/{{create.id}}`）或 JSON `body` 精确字段/元素中引用该唯一标识。清理后自动回查核零，预先绑定 `cleanup_contract`：默认 `GET` 回查传 `{"verify_path":"/items?name={id}","count_path":"remaining"}`（列表核实用 `list_path`）；POST-RPC 查询接口可追加 `"verify_method":"POST","verify_body":{...}`（在 JSON 精确字段/元素中含 `{id}`）。无 HTTP 物理删除接口时，通过 `service_verify.py` 外层配置 `cleanup_cmd`（末行输出实测 JSON `{"remaining":0}`）即可托管嵌套 `http_suite` 的写用例清理，免配内层 HTTP `cleanup`，仍受 `service_passed=true` 交付门禁约束。回查按原目标、查询路径、字段和标识逐项核对。无预设契约的历史记录只接受 remaining、remainingCount 或 residualCount，需人工确认业务含义。复合标识或非路径/正文归属不得凭猜测自动销账。
 - 服务内置用例须声明状态码与断言。查询 POST（含 ready）标 `mode=read_only`。使用 setup_cmd 或 verify_cmd 须声明布尔 `data_writes`。内置写入或辅助命令写入必须有 `cleanup_cmd`，按任务归属清理并回查，最后一行输出实测 JSON `{"remaining":0}`。同一版本已经使用嵌套批测时，后续须用 service_verify 完整重验，单跑内层会返回 SERVICE_REQUIRED。传给 finish 的 service_verify 须为执行器 result；失败证据不可通过手工字段改写。run_timeout 限定服务验收业务阶段，业务清理、进程回收、端口核实另计。HTTP 连接成功后按绝对时间中止慢速响应，系统解析地址和进程启动阶段仍可能有调度延迟。

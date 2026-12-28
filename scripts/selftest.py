@@ -3182,12 +3182,228 @@ def test_install_antigravity_sync_and_doctor():
         assert doc2.returncode == 0 and "antigravity | 副本校验通过" in doc2.stdout, doc2.stdout + doc2.stderr
 
 
+def test_external_cleanup_and_post_rpc_cleanup():
+    import socket
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    import http_suite as http
+
+    # 1) 验证 POST JSON Body 清理 + POST verify_body 零残留回查，以及伪造外部清理标记被拦截
+    store = set()
+
+    class RpcHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            if self.path == "/api/items/add":
+                code = body["code"]
+                store.add(code)
+                resp = {"status": 200, "data": {"id": code}}
+            elif self.path == "/api/items/del-batch":
+                for item in body:
+                    store.discard(item)
+                resp = {"status": 200, "ok": True}
+            elif self.path == "/api/items/page":
+                code = body.get("code")
+                rows = [{"code": x} for x in sorted(store) if not code or x == code]
+                resp = {"page": {"totalCount": len(rows)}, "data": rows}
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    server = HTTPServer(("127.0.0.1", 0), RpcHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp).resolve()
+            write(project / "Host" / "appsettings.json", "{}")
+            base_url = f"http://127.0.0.1:{port}"
+            # 1a) 独立调用 http_suite.py 通过 JSON 伪造 _external_cleanup / _nested_service 必须被拦截
+            spoof_payload = {
+                "suite": {
+                    "task_id": "rpc-spoof",
+                    "requirement_revision": 1,
+                    "base_url": base_url,
+                    "config_source": "Host/appsettings.json",
+                    "report": ".lxl-skills/deliveries/rpc-spoof.md",
+                    "_nested_service": True,
+                    "_external_cleanup": True,
+                    "cases": [
+                        {
+                            "id": "add_item",
+                            "acceptance_id": "AC-1",
+                            "name": "新增",
+                            "mode": "write_isolated",
+                            "method": "POST",
+                            "path": "/api/items/add",
+                            "headers": {"Content-Type": "application/json"},
+                            "body": {"code": "RPC_SPOOF_1"},
+                            "expected": {"status": 200, "json_equals": {"status": 200}},
+                        }
+                    ],
+                }
+            }
+            spoof_proc = subprocess.run(
+                [sys.executable, "-B", str(HTTP_SCRIPT), "--root", str(project), "--input", "-"],
+                input=json.dumps(spoof_payload).encode("utf-8"),
+                capture_output=True,
+                timeout=30,
+            )
+            spoof_out = json.loads(spoof_proc.stdout.decode("utf-8"))
+            assert spoof_proc.returncode == 2 and spoof_out["error"]["code"] == "CLEANUP_REQUIRED", spoof_out
+            assert not store
+
+            # 1b) POST JSON Body 清理 + POST verify_body 回查通过
+            post_suite = {
+                "suite": {
+                    "task_id": "rpc-post-clean",
+                    "requirement_revision": 1,
+                    "base_url": base_url,
+                    "config_source": "Host/appsettings.json",
+                    "report": ".lxl-skills/deliveries/rpc-post-clean.md",
+                    "cases": [
+                        {
+                            "id": "add_item",
+                            "acceptance_id": "AC-1",
+                            "name": "新增记录",
+                            "mode": "write_isolated",
+                            "method": "POST",
+                            "path": "/api/items/add",
+                            "headers": {"Content-Type": "application/json"},
+                            "body": {"code": "RPC_OK_1"},
+                            "extract": {"id": "data.id"},
+                            "expected": {"status": 200, "json_equals": {"status": 200}},
+                        }
+                    ],
+                    "cleanup": [
+                        {
+                            "id": "del_item",
+                            "acceptance_id": "CL-1",
+                            "name": "POST JSON Body 清理",
+                            "mode": "write_isolated",
+                            "method": "POST",
+                            "path": "/api/items/del-batch",
+                            "headers": {"Content-Type": "application/json"},
+                            "body": ["{{add_item.id}}"],
+                            "run_if_extracted": ["add_item.id"],
+                            "cleanup_contract": {
+                                "verify_method": "POST",
+                                "verify_path": "/api/items/page",
+                                "verify_body": {"code": "{id}"},
+                                "count_path": "page.totalCount",
+                            },
+                            "expected": {"status": 200, "json_equals": {"ok": True}},
+                        }
+                    ],
+                }
+            }
+            res = http.execute(project, post_suite, details=True)
+            assert res["result"] == "passed" and res["cleanup"] == {"passed": 1, "failed": 0, "skipped": 0}, res
+            assert not store
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # 2) 验证 service_verify.py 外层 cleanup_cmd 托管嵌套 http_suite 写用例（remaining=0 通过，remaining=1 拦截）
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        svc_port = s.getsockname()[1]
+
+    svc_code = (
+        "import json, sys\n"
+        "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+        "port = int(sys.argv[1])\n"
+        "class H(BaseHTTPRequestHandler):\n"
+        "    def log_message(self, *a): pass\n"
+        "    def do_POST(self):\n"
+        "        n = int(self.headers.get('Content-Length') or 0)\n"
+        "        if n: self.rfile.read(n)\n"
+        "        body = json.dumps({'status': 200, 'data': {'id': 'EXT_1'}}).encode()\n"
+        "        self.send_response(200); self.send_header('Content-Type', 'application/json'); self.end_headers(); self.wfile.write(body)\n"
+        "HTTPServer(('127.0.0.1', port), H).serve_forever()\n"
+    )
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp).resolve()
+        write(project / "Host" / "appsettings.json", "{}")
+        spec = {
+            "cmd": [sys.executable, "-c", svc_code, str(svc_port)],
+            "cwd": str(project),
+            "ports": [svc_port],
+            "ready": {
+                "tcp_port": svc_port,
+                "http_url": f"http://127.0.0.1:{svc_port}/api/ready",
+                "http_method": "POST",
+                "mode": "read_only",
+                "http_body": {},
+                "http_timeout": 10,
+            },
+            "http_suite": {
+                "root": str(project),
+                "payload": {
+                    "suite": {
+                        "task_id": "ext-clean-1",
+                        "requirement_revision": 1,
+                        "base_url": f"http://127.0.0.1:{svc_port}",
+                        "config_source": "Host/appsettings.json",
+                        "report": ".lxl-skills/deliveries/ext-clean-1.md",
+                        "cases": [
+                            {
+                                "id": "add_only",
+                                "acceptance_id": "AC-1",
+                                "name": "写接口无HTTP删除",
+                                "mode": "write_isolated",
+                                "method": "POST",
+                                "path": "/api/add",
+                                "headers": {"Content-Type": "application/json"},
+                                "body": {"code": "EXT_1"},
+                                "expected": {"status": 200, "json_equals": {"status": 200}},
+                            }
+                        ],
+                    }
+                },
+            },
+            "cleanup_cmd": [sys.executable, "-c", "print('{\"remaining\": 0}')"],
+        }
+        ok_res = service_verify(["run", "--input", "-"], payload=spec)["result"]
+        assert ok_res["passed"] is True and ok_res["data_writes"] is True and ok_res["data_cleanup"] == "verified_zero", ok_res
+        assert ok_res["http_suite"]["ok"] is True and ok_res["http_suite"]["result"]["result"] == "passed", ok_res
+        report_text = (project / ".lxl-skills/deliveries/ext-clean-1.md").read_text(encoding="utf-8")
+        assert "cleanup_cmd" in report_text
+
+        bad_spec = dict(spec, cleanup_cmd=[sys.executable, "-c", "print('{\"remaining\": 1}')"])
+        bad_spec["http_suite"] = {
+            "root": str(project),
+            "payload": {
+                "suite": dict(
+                    spec["http_suite"]["payload"]["suite"],
+                    task_id="ext-clean-2",
+                    report=".lxl-skills/deliveries/ext-clean-2.md",
+                )
+            },
+        }
+        fail_res = service_verify(["run", "--input", "-"], payload=bad_spec)["result"]
+        assert fail_res["passed"] is False and fail_res["data_cleanup"] == "pending", fail_res
+
+
 def main():
     # Windows CI 默认 cp1252，打印中文失败信息会二次崩溃并掩盖真因。
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     tests = [
+        test_external_cleanup_and_post_rpc_cleanup,
         test_install_antigravity_sync_and_doctor,
         test_side_effects_authorization_guard,
         test_l2_tracked_and_ignored,

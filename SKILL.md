@@ -3,7 +3,7 @@ name: lxl-skills
 description: 仅在用户显式调用时，分析当前目录的 Markdown、图片与软件需求，并按授权闭环推进实现、审查、自动 curl 验收与交付。
 metadata:
   short-description: 显式触发的开发任务闭环
-  version: "2.8.1"
+  version: "2.8.2"
   schema-version: "3"
 ---
 
@@ -23,10 +23,10 @@ metadata:
 | 级别 | 判定条件 | 流程特征 |
 | --- | --- | --- |
 | **L1 轻量** | 单模块、影响明确、低风险的局部改动，含配套新增的隔离回归测试 | 会话基线、精简方案、按验收条件验证、会话交付 |
-| **L2-normal** | 影响明确的新接口、跨模块常规 CRUD、改动已有测试断言或共享测试设施 | `checkpoint.py`（`start`→`review`→`finish`），主 Agent 自检与自动验收，写综合报告 |
-| **L2-high** | 改表结构 DDL、金额/库存/寿命等核心计算、权限/审批/隔离、事务/并发/MQ 或影响不明 | 走 `checkpoint.py`，派发独立 Reviewer 与 Verifier，写综合报告 |
+| **L2-normal** | 影响明确的新接口、跨模块常规 CRUD、向后兼容的常规新增可空列（仅 `ADD COLUMN IF NOT EXISTS` 可空列/常量默认值，不改删既有列/约束/索引、不刷存量数据且不涉核心计算与权限）、改动已有测试断言或共享测试设施 | `checkpoint.py`（`start`→`review`→`finish`），主 Agent 自检与自动验收，写综合报告 |
+| **L2-high** | 建表、删改列、收窄类型、加非空/唯一约束、数据迁移等高风险 DDL、金额/库存/寿命等核心计算、权限/审批/隔离、事务/并发/MQ 或影响不明 | 走 `checkpoint.py`，派发独立 Reviewer 与 Verifier，写综合报告 |
 
-定级前，新增实体属性先核对持久化需求与已有列。建表、改表、持久化映射变更及相关 SQL 审查按[建表与改表规则](references/database-schema.md)调查。分析与审查保持只读，实施 DDL 走 L2-high。
+定级前，新增实体属性先核对持久化需求与已有列。建表、改表、持久化映射变更及相关 SQL 审查按[建表与改表规则](references/database-schema.md)调查。分析与审查保持只读；向后兼容的常规新增可空列可走 L2-normal，其余实施 DDL 走 L2-high（执行 DDL 均须单独明确授权）。
 
 优先判高风险。按业务影响、可恢复性和验证难度定级，文件数量只作线索。L1 发现跨模块或风险升高按 [L1 交接](workflows/l1-lite.md) 转 L2，L2-normal 发现高风险立即升 L2-high。
 
