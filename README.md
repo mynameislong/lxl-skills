@@ -1,8 +1,15 @@
 # lxl-skills
 
-面向 **Codex** 和 **Claude Code** 的中文开发闭环技能：只读调研 → 方案确认 → 授权实施 → 审查与真实验收 → 自动清理交付。
+[![CI](https://github.com/mynameislong/lxl-skills/actions/workflows/ci.yml/badge.svg)](https://github.com/mynameislong/lxl-skills/actions/workflows/ci.yml)
 
-[使用手册](USAGE.md) · [技能规则](SKILL.md) · [更新记录](CHANGELOG.md) · [MIT 许可](LICENSE)
+面向 **Codex**、**Claude Code** 的中文开发闭环技能（Windows 安装器另支持 **Antigravity** 同步）：只读调研 → 方案确认 → 授权实施 → 审查与真实验收 → 自动清理交付。主要面向 **.NET / PostgreSQL / Windows** 业务项目；其他技术栈可复用流程与验收工具，规范部分需自行裁剪。
+
+[使用手册](USAGE.md) · [技能规则](SKILL.md) · [更新记录](CHANGELOG.md) · [示例走查](examples/order-filter-walkthrough.md) · [MIT 许可](LICENSE)
+
+## 适合谁 / 不适合谁
+
+- **适合**：用 Codex / Claude Code 改业务代码，希望改动范围、验收证据、测试数据清理都可控可核对的人；.NET + PostgreSQL + Windows 项目开箱即用。
+- **不适合**：只想要提示词模板、或希望 AI 全自动无人值守改生产代码的人——本技能默认显式触发、方案先确认，DDL/生产配置/Git 推送都要单独授权。
 
 ## 做什么
 
@@ -24,7 +31,7 @@
 
 ## 快速开始
 
-> 依赖：**Codex** 或 **Claude Code**、**Python 3.11+**、**curl**，以及目标项目自身的构建运行环境。
+> 依赖：**Codex** 或 **Claude Code**（Windows 另支持 Antigravity 同步）、**Python 3.11+**、**curl**，以及目标项目自身的构建运行环境。
 
 ### 1. 安装
 
@@ -39,6 +46,8 @@ cd lxl-skills
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Doctor
 ```
+
+Windows 安装器还会自动纳管已存在的 Antigravity 技能目录（`~/.gemini/config/skills`），同步/体检/卸载统一处理；自定义目录用 `-AntigravityDir <路径>`。macOS/Linux 安装器暂不支持 Antigravity。
 
 **macOS / Linux（Bash）**
 
