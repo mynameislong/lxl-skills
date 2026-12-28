@@ -40,6 +40,10 @@ jobs:
         shell: bash
         run: bash ./scripts/install.sh --validate
 
+      - name: Install test dependency (PyYAML)
+        shell: bash
+        run: python -m pip install pyyaml
+
       - name: Run selftest
         shell: bash
         run: python scripts/selftest.py
