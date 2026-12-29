@@ -1,5 +1,7 @@
 # lxl-skills
 
+![lxl-skills 示例图：定位→修复→复查→验收的开发闭环与安全护栏](assets/banner.webp)
+
 [![CI](https://github.com/mynameislong/lxl-skills/actions/workflows/ci.yml/badge.svg)](https://github.com/mynameislong/lxl-skills/actions/workflows/ci.yml)
 
 面向 **Codex**、**Claude Code** 的中文开发闭环技能（Windows 安装器另支持 **Antigravity** 同步）：只读调研 → 方案确认 → 授权实施 → 审查与真实验收 → 自动清理交付。主要面向 **.NET / PostgreSQL / Windows** 业务项目；其他技术栈可复用流程与验收工具，规范部分需自行裁剪。
