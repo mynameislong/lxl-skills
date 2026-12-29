@@ -44,8 +44,11 @@ if command -v cygpath >/dev/null 2>&1; then
   esac
   if [ "$dry_run" -eq 1 ]; then args+=(-DryRun); fi
   if [ "$verbose_backups" -eq 1 ]; then args+=(-VerboseBackups); fi
-  exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -aw "$source_dir/scripts/install.ps1")" \
-    -ClaudeDir "$(cygpath -aw "$claude_root")" -CodexDir "$(cygpath -aw "$codex_root")" "${args[@]}"
+  # 无位置参数时由 PowerShell 自动识别平台；显式目录允许用空串占位。
+  if [ "${#directories[@]}" -gt 0 ]; then
+    args+=(-ClaudeDir "$(cygpath -aw "$claude_root")" -CodexDir "$(cygpath -aw "$codex_root")")
+  fi
+  exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -aw "$source_dir/scripts/install.ps1")" "${args[@]}"
 fi
 
 if command -v sha256sum >/dev/null 2>&1; then hash_command=(sha256sum)

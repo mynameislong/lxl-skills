@@ -2430,6 +2430,9 @@ def test_profile_multiple_hosts():
         assert options["host_candidates"] == ["A/A.csproj", "B/B.csproj"] and "ports" not in options["profile"]
         draft = service_verify(cmd + ["--host", "A/A.csproj"])["result"]["profile"]
         assert draft["ports"] == [8881] and draft["config_sources"] == [launch]
+        assert '--urls "http://localhost:8881"' in draft["commands"]["start"], draft
+        draft_b = service_verify(cmd + ["--host", "B/B.csproj"])["result"]["profile"]
+        assert draft_b["ports"] == [8882] and "--urls" not in draft_b["commands"]["start"], draft_b
         assert "A/A.csproj" in draft["commands"]["build"]
         for raw_host in ("A\\A.csproj", ".\\A\\A.csproj", "./A/A.csproj"):
             win_draft = service_verify(cmd + ["--host", raw_host])["result"]["profile"]
@@ -3738,12 +3741,183 @@ def test_profile_auto_inject_and_auto_finish():
                 raise AssertionError(f"应拒绝非法用例：{bad_case}")
 
 
+def test_git_bash_install_arguments():
+    import shutil
+    git = shutil.which("git")
+    if os.name != "nt" or not git:
+        return
+    bash = Path(git).parent.parent / "bin/bash.exe"
+    if not bash.is_file():
+        print("SKIP 未定位 Git Bash")
+        return
+    # 截获转交参数，使用真实 cygpath，不运行安装器。
+    capture = 'function exec() { printf "%s\n" "$@"; exit 0; }; source scripts/install.sh --doctor "$@"'
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        env = dict(os.environ, CLAUDE_CONFIG_DIR=str(root / "C"), CODEX_HOME=str(root / "X"))
+        a, b = str(root / "A custom"), str(root / "B custom")
+        default_a, default_b = str(root / "C/skills"), str(root / "X/skills")
+        for args, expected in [([], []), ([a], [a, default_b]), (["", b], [default_a, b]),
+                               ([a, b], [a, b]), (["", ""], [default_a, default_b])]:
+            output = subprocess.check_output([str(bash), "-c", capture, "bash", *args], env=env,
+                                             cwd=SCRIPT.parent.parent).decode("utf-8").splitlines()
+            assert "-Doctor" in output, output
+            actual = [output[i+1] for i, arg in enumerate(output) if arg in ("-ClaudeDir", "-CodexDir")]
+            assert actual == expected, output
+
+
+def test_launch_profile_endpoints():
+    from argparse import Namespace
+    import service_verify as svc
+    from lxl_checkpoint import profile
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        write(root / "Host.csproj", '<Project Sdk="Microsoft.NET.Sdk.Web"/>')
+        write(root / "appsettings.json", '{}')
+
+        def draft(*urls):
+            profiles = {"iis": dict(commandName="IISExpress", applicationUrl="http://localhost:9000"),
+                        "other": dict(commandName="Executable", applicationUrl="http://localhost:9001")}
+            profiles.update({str(i): dict(commandName="Project", applicationUrl=url) for i, url in enumerate(urls)})
+            write(root / "Properties/launchSettings.json", json.dumps(dict(profiles=profiles)))
+            return svc.op_init_profile(Namespace(root=root))["profile"]
+
+        single = draft("https://localhost:7010", "http://localhost:5010", "http://localhost:5020")
+        assert single["ports"] == [5010] and single["commands"]["start"].endswith('--urls "http://localhost:5010"')
+        assert svc._profile_endpoint(svc._split_cmd(single["commands"]["start"]), 5010) == "http://127.0.0.1:5010"
+        multi = draft("https://localhost:7010;http://localhost:5010;http://localhost:5010")
+        assert multi["ports"] == [5010, 7010] and multi["commands"]["start"].endswith(
+            '--urls "http://localhost:5010;https://localhost:7010"')
+        for wildcard in ("0.0.0.0", "*", "+", "[::]"):
+            local = draft(f"http://{wildcard}:8010")
+            host = "[::1]" if wildcard == "[::]" else "127.0.0.1"
+            assert local["notes"] and local["commands"]["start"].endswith(f'--urls "http://{host}:8010"')
+        remote = draft("http://example.test:8080", "http://192.168.1.10:9090", "http://localhost:65536")
+        assert "ports" not in remote and "--urls" not in remote["commands"]["start"] and len(remote["notes"]) == 2
+        for url in ("https://localhost:7010", "http://[::1]:7010"):
+            profile.write_profile(root, dict(user_confirmed=True, profile=draft(url)))
+            suite = {}
+            spec = dict(root=str(root), http_suite=dict(payload=dict(suite=suite)))
+            svc._apply_profile_defaults(spec)
+            assert spec["base_url"] == suite["base_url"] == url and spec["ready"] == {"tcp_port": 7010}
+            manual = dict(root=str(root), cmd=["dotnet", "Manual.dll"], ports=[9456],
+                          base_url="http://localhost:9456", ready=dict(tcp_port=9456))
+            original = manual.copy()
+            svc._apply_profile_defaults(manual)
+            assert all(manual[k] == v for k, v in original.items())
+
+
+def test_dotnet_launch_options():
+    import service_verify as svc
+    cmd = ["dotnet", "run", "--", "--launch-profile", "app-argument"]
+    svc._service_environment(cmd, {})
+    assert cmd == ["dotnet", "run", "--no-launch-profile", "--", "--launch-profile", "app-argument"]
+    for options in (["--no-launch-profile"], ["-lp", "Custom"], ["--launch-profile=Custom"]):
+        cmd = ["dotnet.exe", "run", *options]
+        svc._service_environment(cmd, {})
+        assert cmd[2:] == options
+    cmd = ["dotnet", "run"]
+    svc._service_environment(cmd, {"inherit_dotnet_env": True})
+    assert cmd == ["dotnet", "run"]
+    assert svc._service_environment(["python", "run"], {})[1] is None
+    try:
+        svc._service_environment(cmd, {"inherit_dotnet_env": "false"})
+        raise AssertionError("invalid inherit_dotnet_env")
+    except svc.VerifyError as exc:
+        assert exc.code == "INVALID_INPUT"
+
+
+def test_dotnet_env_and_junction_guards():
+    import socket
+    import http_suite
+    with tempfile.TemporaryDirectory() as temp:
+        base = Path(temp).resolve()
+        outside = base / "outside"
+        outside.mkdir()
+        write(outside / "appsettings.json", '{"secret":"outside"}')
+        project = base / "proj"
+        project.mkdir()
+        link_dir = project / "linked"
+        if os.name == "nt":
+            res = subprocess.run(["cmd", "/c", "mklink", "/J", str(link_dir), str(outside)],
+                                 capture_output=True, text=True, check=False)
+            assert res.returncode == 0, res.stderr
+        else:
+            os.symlink(outside, link_dir)
+        try:
+            http_suite.project_path(project, "linked/appsettings.json", "config_source")
+            raise AssertionError("http_suite.project_path must reject Windows junction / symlink")
+        except http_suite.SuiteError as exc:
+            assert exc.code == "UNSAFE_PATH", exc
+
+        # dotnet 启动默认不继承宿主残留的 ASPNETCORE_ENVIRONMENT，显式传入 env 时保留。
+        fake_bin = base / "fakebin"
+        fake_bin.mkdir()
+        srv = project / "env_srv.py"
+        write(srv, (
+            "import json, os, sys\n"
+            "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+            "class H(BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def do_GET(self):\n"
+            "        body = json.dumps({'asp': os.environ.get('ASPNETCORE_ENVIRONMENT', ''), 'dot': os.environ.get('DOTNET_ENVIRONMENT', '')}).encode()\n"
+            "        self.send_response(200); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)\n"
+            "HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n"
+        ))
+        if os.name == "nt":
+            wrapper = fake_bin / "dotnet.cmd"
+            write(wrapper, f'@echo off\r\n"{sys.executable}" -B "{srv}" %*\r\n')
+        else:
+            wrapper = fake_bin / "dotnet"
+            write(wrapper, f'#!/bin/sh\nexec "{sys.executable}" -B "{srv}" "$@"\n')
+            wrapper.chmod(0o755)
+        def _free_port():
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return s.getsockname()[1]
+
+        old_asp = os.environ.get("ASPNETCORE_ENVIRONMENT")
+        old_dot = os.environ.get("DOTNET_ENVIRONMENT")
+        os.environ["ASPNETCORE_ENVIRONMENT"] = "Development"
+        os.environ["DOTNET_ENVIRONMENT"] = "Development"
+        try:
+            probe = [sys.executable, "-B", "-c", "import os,json; print(json.dumps([os.getenv(k,'') for k in "
+                     "('ASPNETCORE_ENVIRONMENT','DOTNET_ENVIRONMENT','LXL_SELFTEST_SERVICE_ONLY')]))"]
+            for options, asp, dot in [({}, "", ""), ({"env": {"ASPNETCORE_ENVIRONMENT": "Development"}}, "Development", ""),
+                                      ({"inherit_dotnet_env": True}, "Development", "Development"),
+                                      ({"inherit_dotnet_env": True, "env": {"DOTNET_ENVIRONMENT": "Test"}}, "Development", "Test")]:
+                port = _free_port()
+                options.setdefault("env", {})["LXL_SELFTEST_SERVICE_ONLY"] = "isolated"
+                result = service_verify(["run", "--input", "-"], payload={
+                    **options, "cmd": [str(wrapper), str(port)], "cwd": str(project), "ports": [port],
+                    "data_writes": False, "setup_cmd": probe, "verify_cmd": probe, "cleanup_cmd": probe,
+                    "cases": [{"id": "env", "method": "GET", "path": "/",
+                               "expected": {"status": 200, "json_equals": {"asp": asp, "dot": dot}}}],
+                })["result"]
+                assert result["passed"] and result["ports_released"], result
+                for stage in ("setup", "verify_cmd", "cleanup"):
+                    assert json.loads(result[stage]["stdout"]) == [asp, dot, ""], result[stage]
+        finally:
+            if old_asp is None:
+                os.environ.pop("ASPNETCORE_ENVIRONMENT", None)
+            else:
+                os.environ["ASPNETCORE_ENVIRONMENT"] = old_asp
+            if old_dot is None:
+                os.environ.pop("DOTNET_ENVIRONMENT", None)
+            else:
+                os.environ["DOTNET_ENVIRONMENT"] = old_dot
+
+
 def main():
     # Windows CI 默认 cp1252，打印中文失败信息会二次崩溃并掩盖真因。
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     tests = [
+        test_git_bash_install_arguments,
+        test_launch_profile_endpoints,
+        test_dotnet_launch_options,
+        test_dotnet_env_and_junction_guards,
         test_profile_auto_inject_and_auto_finish,
         test_temporary_file_ownership,
         test_post_residual_recheck,

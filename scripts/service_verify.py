@@ -334,9 +334,45 @@ def _decode_output(raw: bytes | None) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def _python_env() -> dict[str, str]:
+DOTNET_ENV_KEYS = ("ASPNETCORE_ENVIRONMENT", "DOTNET_ENVIRONMENT")
+
+
+def _service_environment(cmd, spec):
+    """只向辅助进程共享 .NET 环境选择，不传递服务专用变量。"""
+    env = os.environ.copy()
+    overrides = spec.get("env")
+    if overrides is None:
+        overrides = {}
+    if not isinstance(overrides, dict):
+        bad("INVALID_INPUT", "env 必须是对象")
+    dotnet = Path(cmd[0]).stem.lower() == "dotnet"
+    if dotnet:
+        inherit = spec.get("inherit_dotnet_env", False)
+        if type(inherit) is not bool:
+            bad("INVALID_INPUT", "inherit_dotnet_env 必须是布尔值")
+        if not inherit:
+            for key in DOTNET_ENV_KEYS:
+                env.pop(key, None)
+            if cmd[1:2] == ["run"]:
+                end = cmd.index("--") if "--" in cmd else len(cmd)
+                if not any(arg.split("=", 1)[0] in ("--launch-profile", "-lp", "--no-launch-profile")
+                           for arg in cmd[2:end]):
+                    cmd.insert(2, "--no-launch-profile")
+    for key, value in overrides.items():
+        if dotnet and os.name == "nt" and key.upper() in DOTNET_ENV_KEYS:
+            key = key.upper()
+        env[key] = str(value)
+    selected = {key: env[key] for key in DOTNET_ENV_KEYS if key in env} if dotnet else None
+    return env, selected
+
+
+def _python_env(dotnet_env=None) -> dict[str, str]:
     """确保 shell/子进程优先继承当前运行 service_verify.py 的 Python 解释器目录。"""
     env = os.environ.copy()
+    if dotnet_env is not None:
+        for key in DOTNET_ENV_KEYS:
+            env.pop(key, None)
+        env.update(dotnet_env)
     py_dir = str(Path(sys.executable).resolve().parent)
     path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
     cur_path = env.get(path_key, "")
@@ -346,9 +382,8 @@ def _python_env() -> dict[str, str]:
     return env
 
 
-def _run_aux_cmd(cmd, cwd: str | None, timeout: float = 60.0,
+def _run_aux_cmd(cmd, cwd: str | None, *, env, timeout: float = 60.0,
                  redact_secrets: list[str] | None = None) -> dict:
-    env = _python_env()
     if isinstance(cmd, str):
         proc = run_managed(cmd, shell=True, cwd=cwd, env=env, timeout=timeout)
     elif isinstance(cmd, list) and cmd:
@@ -479,6 +514,28 @@ def _split_cmd(value):
     return []
 
 
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+WILDCARD_HOSTS = {"0.0.0.0", "*", "+", "[::]"}
+LOCAL_ENDPOINT = re.compile(r"(https?)://([a-z0-9._+-]+|\[::1?\]|[*]):([0-9]{1,5})/?")
+
+
+def _profile_endpoint(cmd, port):
+    """从画像的本地 --urls 还原请求协议与主机，不额外开启 HTTP 探活。"""
+    if not cmd or "--urls" not in cmd or Path(cmd[0]).stem.lower() != "dotnet":
+        return None
+    index = cmd.index("--urls") + 1
+    if index >= len(cmd):
+        return None
+    for url in cmd[index].split(";"):
+        match = LOCAL_ENDPOINT.fullmatch(url)
+        if match and int(match[3]) == port and match[2] in LOOPBACK_HOSTS:
+            # 保留 HTTP 的数字回环快速路径，HTTPS 仍用证书对应的主机名。
+            if match[1] == "http" and match[2] == "localhost":
+                return f"http://127.0.0.1:{port}"
+            return url.rstrip("/")
+    return None
+
+
 def _apply_profile_defaults(spec):
     """仅当项目画像有效且未过期时自动注入缺省启服与配置参数；显式入参优先。"""
     if __package__:
@@ -499,6 +556,7 @@ def _apply_profile_defaults(spec):
     prof = info["profile"]
     if not spec.get("cwd"):
         spec["cwd"] = str(project)
+    start_cmd = None
     if not spec.get("cmd"):
         start_cmd = _split_cmd((prof.get("commands") or {}).get("start"))
         if start_cmd:
@@ -506,9 +564,14 @@ def _apply_profile_defaults(spec):
     if not spec.get("ports") and prof.get("ports"):
         spec["ports"] = list(prof["ports"])
     ports = spec.get("ports") or []
+    if isinstance(ports, str):
+        ports = spec["ports"] = parse_ports(ports)
     ready = dict(spec.get("ready") or {})
     if ports and "tcp_port" not in ready:
         ready["tcp_port"] = ports[0]
+    endpoint = _profile_endpoint(start_cmd, int(ready["tcp_port"])) if ports and start_cmd else None
+    if endpoint:
+        spec.setdefault("base_url", endpoint)
     if prof.get("ready_url") and "http_url" not in ready:
         ready["http_url"] = prof["ready_url"]
     if ready:
@@ -524,7 +587,7 @@ def _apply_profile_defaults(spec):
             if default_cfg and not suite.get("config_source"):
                 suite["config_source"] = default_cfg
             if ports and not suite.get("base_url"):
-                suite["base_url"] = f"http://127.0.0.1:{ports[0]}"
+                suite["base_url"] = endpoint or f"http://127.0.0.1:{ports[0]}"
     return {
         "root": str(project),
         "startup_project": prof.get("startup_project"),
@@ -549,6 +612,7 @@ def op_run(args):
     if not isinstance(cmd, list) or not cmd:
         bad("INVALID_INPUT", "run 需要非空数组 cmd")
     cmd = [str(x) for x in cmd]
+    env, dotnet_env = _service_environment(cmd, spec)
     cwd = spec.get("cwd")
     if cwd is not None and not Path(cwd).is_dir():
         bad("INVALID_CWD", f"工作目录不存在：{cwd}")
@@ -630,9 +694,12 @@ def op_run(args):
                 writes = True
             # 只做临时文件清理时，不能代替上轮的数据核零。
             suite_external_cleanup = writes
-        context = evidence.digest([cmd, cwd, ports, ready, writes, spec.get("env"), spec.get("environment_id"),
-                                   *[spec.get(k) for k in ("setup_cmd", "verify_cmd", "cleanup_cmd",
-                                                          "setup_cwd", "verify_cwd", "cleanup_cwd")]])
+        context_fields = [cmd, cwd, ports, ready, writes, spec.get("env"), spec.get("environment_id"),
+                          *[spec.get(k) for k in ("setup_cmd", "verify_cmd", "cleanup_cmd",
+                                                 "setup_cwd", "verify_cwd", "cleanup_cwd")]]
+        if dotnet_env is not None:
+            context_fields.append(dotnet_env)
+        context = evidence.digest(context_fields)
         suite_payload["suite"] = dict(raw_suite, _nested_service=True, _service_context=context)
         suite_payload["suite"]["_external_cleanup"] = suite_external_cleanup
         try:
@@ -690,9 +757,8 @@ def op_run(args):
     if diagnostics:
         timing["preflight"] = round((time.perf_counter() - run_started) * 1000, 3)
 
-    env = os.environ.copy()
-    for k, v in (spec.get("env") or {}).items():
-        env[str(k)] = str(v)
+    needs_aux = http_suite_cfg or spec.get("setup_cmd") or spec.get("verify_cmd") or cleanup
+    aux_env = _python_env(dotnet_env) if needs_aux else None
 
     redact_secrets = [s for s in (spec.get("redact") or []) if isinstance(s, str) and s]
     redact_secrets.extend(_collect_secret_headers(http_headers))
@@ -802,7 +868,7 @@ def op_run(args):
                 setup_cmd = spec.get("setup_cmd")
                 setup_ok = True
                 if setup_cmd:
-                    setup_res = _run_aux_cmd(setup_cmd, cwd=spec.get("setup_cwd") or cwd,
+                    setup_res = _run_aux_cmd(setup_cmd, cwd=spec.get("setup_cwd") or cwd, env=aux_env,
                                              timeout=remaining(spec.get("setup_timeout", 60.0)),
                                              redact_secrets=redact_secrets)
                     result["setup"] = setup_res
@@ -844,7 +910,7 @@ def op_run(args):
                         sproc = run_managed(
                             suite_cmd,
                             input=json.dumps(suite_payload, ensure_ascii=False).encode("utf-8"),
-                            env=_python_env(),
+                            env=aux_env,
                             timeout=outer_timeout,
                         )
                         decoded_out = _decode_output(sproc.stdout)
@@ -870,7 +936,7 @@ def op_run(args):
                     if verify_cmd and (not http_suite_cfg or (
                             result["http_suite"].get("ok")
                             and (result["http_suite"].get("result") or {}).get("result") == "passed")):
-                        vres = _run_aux_cmd(verify_cmd, cwd=spec.get("verify_cwd") or cwd,
+                        vres = _run_aux_cmd(verify_cmd, cwd=spec.get("verify_cwd") or cwd, env=aux_env,
                                             timeout=remaining(spec.get("verify_timeout", 120.0)),
                                             redact_secrets=redact_secrets)
                         result["verify_cmd"] = vres
@@ -893,7 +959,7 @@ def op_run(args):
             cleanup_cmd = spec.get("cleanup_cmd")
             if cleanup_cmd:
                 try:
-                    cres = _run_aux_cmd(cleanup_cmd, cwd=spec.get("cleanup_cwd") or cwd,
+                    cres = _run_aux_cmd(cleanup_cmd, cwd=spec.get("cleanup_cwd") or cwd, env=aux_env,
                                         timeout=float(spec.get("cleanup_timeout", 60.0)),
                                         redact_secrets=redact_secrets)
                     result["cleanup"] = cres
@@ -1101,6 +1167,34 @@ def op_template(args):
     }
 
 
+def _launch_endpoints(profiles, notes):
+    """按 profile 分组，只生成已核实格式的本机监听地址。"""
+    for item in profiles.values():
+        if not isinstance(item, dict) or item.get("commandName", "Project") != "Project":
+            continue
+        raw = item.get("applicationUrl")
+        if not isinstance(raw, str):
+            continue
+        endpoints = {}
+        narrowed = False
+        for part in raw.split(";"):
+            match = LOCAL_ENDPOINT.fullmatch(part.strip().lower())
+            if not match or not 1 <= int(match[3]) <= 65535:
+                continue
+            scheme, host, port = match.groups()
+            if host in WILDCARD_HOSTS:
+                host = "[::1]" if host == "[::]" else "127.0.0.1"
+                narrowed = True
+            elif host not in LOOPBACK_HOSTS:
+                notes.append(f"候选 {scheme}://{host}:{port} 非回环地址，核实后可显式指定，未自动绑定")
+                continue
+            endpoints[f"{scheme}://{host}:{int(port)}"] = int(port)
+        if endpoints:
+            # 同一配置内优先 HTTP，其他端口仍需做占用与释放检查。
+            urls = sorted(endpoints, key=lambda url: url.startswith("https:"))
+            yield urls, list(dict.fromkeys(endpoints[url] for url in urls)), narrowed
+
+
 def _extract_ports_from_urls(text: str) -> list[int]:
     found = []
     for match in re.finditer(r"https?://[^/:\s\"']+:(\d{2,5})", text):
@@ -1241,20 +1335,32 @@ def op_init_profile(args):
                 notes.append(f"PostgreSQL schemas: {', '.join(schemas)}")
 
     # 仅在 appsettings.json 未配置监听端口时才回退扫描 launchSettings.json（忽略 IIS Express 端口）。
+    candidates = []
     if not ports:
         for ls_path in launch_settings[:2]:
             try:
                 ls_data = json.loads(strip_jsonc(ls_path.read_text(encoding="utf-8-sig")))
                 config_sources.append(ls_path.relative_to(root).as_posix())
-                for prof_val in (ls_data.get("profiles") or {}).values():
-                    if isinstance(prof_val, dict) and prof_val.get("commandName") == "IISExpress":
-                        continue
-                    if isinstance(prof_val, dict) and isinstance(prof_val.get("applicationUrl"), str):
-                        for p in _extract_ports_from_urls(prof_val["applicationUrl"]):
-                            if p not in ports:
-                                ports.append(p)
+                profiles = ls_data.get("profiles") if isinstance(ls_data, dict) else None
+                if not isinstance(profiles, dict):
+                    continue
+                if commands.get("start", "").startswith("dotnet "):
+                    candidates.extend(_launch_endpoints(profiles, notes))
+                else:
+                    # 无可生成的 .NET 启动命令时，保留原有端口探测行为。
+                    for item in profiles.values():
+                        if (isinstance(item, dict) and item.get("commandName") != "IISExpress"
+                                and isinstance(item.get("applicationUrl"), str)):
+                            for port in _extract_ports_from_urls(item["applicationUrl"]):
+                                if port not in ports:
+                                    ports.append(port)
             except (OSError, json.JSONDecodeError):
                 continue
+    if candidates:
+        urls, ports, narrowed = min(candidates, key=lambda c: (c[0][0].startswith("https:"), c[2]))
+        commands["start"] += f' --urls "{";".join(urls)}"'
+        if narrowed:
+            notes.append("已将 launchSettings.json 中的通配监听地址限制为本机回环地址")
 
     profile_draft = {"schema_version": 1, "stack": stack}
     if hosts:

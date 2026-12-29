@@ -120,7 +120,7 @@ def project_path(root, value, field, allow_missing=False):
             continue
         try:
             info = current.lstat()
-            if stat.S_ISLNK(info.st_mode):
+            if common.is_link(info):
                 bad("UNSAFE_PATH", f"{field} crosses a link: {value}")
         except FileNotFoundError:
             if not allow_missing:
@@ -1246,7 +1246,7 @@ def preserve_previous_revision(path, suite, *, dry_run=False):
         with backup.open("xb") as stream:
             stream.write(raw)
     except FileExistsError:
-        if backup.is_symlink() or not backup.is_file() or backup.read_bytes() != raw:
+        if common.link(backup) or not backup.is_file() or backup.read_bytes() != raw:
             bad("INVALID_REPORT", "历史版本报告已存在且内容不符，请核实归属")
 
 

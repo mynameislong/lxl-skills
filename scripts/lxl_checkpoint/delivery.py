@@ -9,8 +9,8 @@ from . import evidence
 from .common import bad, link, read_regular, remove_empty, report_guard
 from .flow import allowed_side_effects, nonempty
 
-REPORT_VERSION = "3.0.0"
-REPORT_VERSIONS = ("2.8.2", REPORT_VERSION)
+REPORT_VERSION = "3.0.1"
+REPORT_VERSIONS = ("2.8.2", "3.0.0", REPORT_VERSION)
 
 
 def reconcile(request, goal=None, scope=None):

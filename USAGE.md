@@ -72,6 +72,10 @@ python <skill>/scripts/service_verify.py check-ports --ports 8080,8081
 
 `run` 内置端口预检、启服、TCP 优先 + 15s HTTP 探活、统一脱敏（命令输出、日志尾部与响应预览）、`finally` 清理/强杀进程树与端口释放核验。`--strict-exit` 可在 `result.passed=false` 时返回退出码 `1`（仍输出完整 JSON）；`--diagnostics` 只读返回预检、启服、探活、验收、清理、停服和端口释放耗时，不改变验收判定。默认保持退出码 `0` 以兼容旧脚本。
 
+直接以 `dotnet` 启动时，默认清除宿主的 `ASPNETCORE_ENVIRONMENT` 和 `DOTNET_ENVIRONMENT`。未显式选择启动配置的 `dotnet run` 自动加 `--no-launch-profile`。旧调用确需继承时，在 `run` 输入顶层加 `"inherit_dotnet_env": true`。显式 `env` 优先，只有这两个变量同步给准备、验证、清理和嵌套套件。环境选择参与增量验收核对，切换后先核清旧环境残留再全量重验。清除变量不保证只加载主配置，启动时须核实实际目标，详见[配置与环境](references/platform-adapters.md#配置与环境)。
+
+生成 .NET 画像时优先使用主配置端口。回退到 `launchSettings.json` 时只选一个项目配置，优先本机 HTTP，通配监听收窄到回环。画像生成的 `--urls` 同时提供默认请求协议和地址，不新增探活请求。已保存的画像不会自动改写。
+
 多启动项目先根据 `host_candidates` 选定服务。`unverified_configs` 表示旧画像缺少摘要，`changed_configs` 表示内容已变化，两者都须重新核实。更新画像仍需确认。
 
 批测预检失败时不会启动服务。写后查询模板提供创建、提取、依赖和清理占位符，应按业务替换。用 `--workflow` 运行 `scripts/benchmark.py` 可在临时目录测量本机服务验收耗时，不会在日常任务中自动运行。
@@ -84,7 +88,7 @@ python <skill>/scripts/service_verify.py check-ports --ports 8080,8081
 python <skill>/scripts/http_suite.py --root <项目绝对路径> --input - [--diagnostics]
 ```
 
-默认使用 curl。明确允许使用内置传输时，设置 `suite.transport="auto"`，仅简单、独立、无自定义请求头和请求体的 `http://127.0.0.1` 或 `http://[::1]` 只读 GET 可走快速路径。提取、清理、依赖、写入和指定 curl 退出码等场景仍使用 curl。报告标明实际传输，示例命令供复现。要求全部使用 curl 时保持默认。服务验收拒绝未知 `assert_*` 及新旧断言冲突；历史清理核销和中断恢复见[清理记录](references/test-report.md#清理记录)。
+默认使用 curl。明确允许使用内置传输时，设置 `suite.transport="auto"`，仅简单、独立、无自定义请求头和请求体的 `http://127.0.0.1` 或 `http://[::1]` 只读 GET 可走快速路径。提取、清理、依赖、写入和指定 curl 退出码等场景仍使用 curl。报告标明实际传输，示例命令供复现。要求全部使用 curl 时保持默认。L1 与 L2 服务验收统一使用 `expected.*` 断言，拒绝旧式 `expect_status` 与 `assert_*` 字段；历史清理核销和中断恢复见[清理记录](references/test-report.md#清理记录)。
 
 每个用例显式填写 `mode`、`expected.status` 和业务断言；`config_source` 支持常见配置文件（如 `<HostDir>/appsettings*.json`、`application*.yml/yaml/properties`、`config*.json/yaml/toml`、`.env*`、`settings.py`、`pyproject.toml`、`package.json`）。对 `127.0.0.1` / `localhost` / `::1` 默认启用 `--noproxy *`（显式传 `noproxy: false` 可关闭）。支持 `extract` 提取响应变量并在后续用例用 `{{caseId.varName}}` 引用（敏感变量自动脱敏），支持顶层 `cleanup` 阶段按 `run_if_passed` 或 `run_if_extracted` 独立收尾（兼容 URL 路径与 POST JSON Body 删除/回查）；无 HTTP 物理删除接口时，在 `service_verify.py` 外层配置 `cleanup_cmd`（末行输出 `{"remaining":0}`）即可托管嵌套 `http_suite` 写用例清理。可用 `--base-suite .lxl-skills/suites/<模块>.json` 合并历史回归套件，全部通过时可用 `--export-suite` 导出脱敏套件。`--diagnostics` 只读返回准备、校验、用例执行、报告生成、报告写入、响应组装与套件导出的耗时，不改变断言或清理判定；`service_verify.py run --diagnostics` 会同时透传到嵌入的 `http_suite`。完整字段、依赖调度与增量重验（合并保留历次清理记录）见[接口验收](references/test-report.md#http-验收)。
 
@@ -116,6 +120,8 @@ bash ./scripts/install.sh
 | 卸载并备份 | `-Uninstall` | `--uninstall` |
 
 在诊断列出的各安装目录查看 `SKILL.md` 的 `metadata.version`，对照[更新记录](CHANGELOG.md)。Codex 默认 `~/.agents/skills`，设有 `CODEX_HOME` 时用其 `skills`，优先链接。Claude 默认 `~/.claude/skills`，设有 `CLAUDE_CONFIG_DIR` 时用其 `skills`，安装显式触发副本。PowerShell 支持 `-Source`、`-ClaudeDir`、`-CodexDir`，Bash 按 Claude、Codex 顺序传目录。Git Bash 转用 PowerShell。
+
+Git Bash 不传目录时由 PowerShell 自动识别已有的 Antigravity 技能目录。传入目录时可用空字符串占位，例如 `bash scripts/install.sh --doctor "" "./codex-skills"` 使用默认 Claude 目录和自定义 Codex 目录。
 
 `.lxl-skills-install` 核对副本归属和指纹，遇未知目录先核实。更新或卸载的旧版位于同级 `skills.lxl-skills-backups/<批次>/previous`。恢复前核对路径、类型和入口空闲情况，链接只移动链接本身。其他入口单独诊断。安装后新开会话验证。
 

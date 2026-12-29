@@ -59,7 +59,7 @@ skipped: <数量>
 
 ## 业务断言与重验
 
-`expected.status` 必填，可用 100～599 的整数或非空状态码列表。逐项展示实际 HTTP 状态码，未取得状态码判失败。除空正文契约外，还需至少一项非空 `json_equals`、`text_contains` 或 `lists` 业务断言。按真实数据核实业务标识、列表数量、逐行条件与唯一键。
+`expected.status` 必填，可用 100～599 的整数或非空状态码列表。逐项展示实际 HTTP 状态码，未取得状态码判失败。除空正文契约外，还需至少一项非空业务断言（`json_equals`、`text_contains`、`text_not_contains`、`lists`、`lengths`、`order` 或 `not_null`）。按真实数据核实业务标识、列表数量、逐行条件与唯一键。
 
 ```json
 {"status":200,"lists":{"data.items":{"count":2,"all":{"status":"approved"},"unique":"id"}}}

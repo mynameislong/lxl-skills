@@ -1,9 +1,10 @@
 # lxl-skills 更新记录
 
-当前源码兼容优化：L1 升级为无状态极速路径（默认免 `checkpoint.py`，以会话基线核对范围，按需读专项规范）；主入口 `SKILL.md` 瘦身减半并固化 L1/L2 判定表，低频边界沉底至 `references/edge-cases.md`；内置零依赖 `scripts/service_verify.py` 补齐 `template`、`init-profile`、`assert_len`/`assert_order`/`assert_not_null` 与 `http_suite` 一站式串接，并修复 Windows GBK 控制台/子进程解码崩溃与子进程自动继承当前 Python 环境；`checkpoint.py` `start` 支持缺省 `evidence`/`planned_files` 自动补齐、`finish` 支持直接透传 `service_verify` 证据；`.lxl-skills/profile.json` 兼容扩展 `ports`/`ready_url`；保留全部 v3 检查点与 HTTP 套件能力。当前版本以 `SKILL.md` 的 `metadata.version` 为准。
+当前版本演进概要：L1 保持无状态极速路径（默认免 `checkpoint.py`，以会话基线核对范围，按需读专项规范）；主入口 `SKILL.md` 固化 L1/L2 判定表并将低频边界沉底至 `references/edge-cases.md`；内置零依赖 `scripts/service_verify.py` 提供 `template`、`init-profile`、`--profile` 自动注入及与 `http_suite` 一站式串接，L1/L2 统一使用 `expected.*` 断言引擎，并兼容 Windows UTF-8/GBK 解码与子进程 Python 环境继承；`checkpoint.py` 支持 `start` 自动补齐缺省字段与 `finish` 免手抄自动衔接本地实测证据。当前版本以 `SKILL.md` 的 `metadata.version` 为准。
 
 | 版本 | 改动 |
 | --- | --- |
+| 3.0.1 | .NET 服务验收默认隔离宿主环境和隐式启动配置，可用 `inherit_dotnet_env` 恢复继承。生成画像时按同一启动配置匹配本机监听地址、协议与端口。修复 Git Bash 安装目录传参和 Antigravity 自动识别，补齐 Windows 目录联接检查。 |
 | 3.0.0 | 三阶段架构重构：新增 `service_verify.py run --profile` 未过期画像自动注入与验收证据自动落盘，`checkpoint.py finish`/`finish-test` 支持免手抄自动衔接本地实测结果；嵌套验收报告改为状态归口 JSON + 外层确认后一次性单向渲染 Markdown，交付停止正则反解析 MD 并收敛旧版本兼容表；彻底统一 L1/L2 HTTP 用例 Schema 到共享 `expected` 断言引擎，移除 `expect_status`/`assert_*` 旧字段并清理历史残留证据。 |
 | 2.8.2 | 打通 `service_verify.py` 外层 `cleanup_cmd` 与嵌套 `http_suite.py` 外部清理托管（保留零残留与 `service_passed` 交付门禁），`http_suite.py` 新增 POST JSON Body 清理与 `verify_method: "POST"` 回查支持并增强 `template --mode l2` 与校验报错指引；细化 DDL 定级（向后兼容新增可空列走 `L2-normal`）；厘清独立 Verifier 禁调 `finish-test` 边界并将 Windows 原生工具纪律下沉至子代理规范。 |
 | 2.8.1 | 端口释放探测区分 POSIX TIME_WAIT 与真实监听，修复 Linux 下误报未释放；新增 CI（三系统校验与自测）、README 定位与示例走查。 |

@@ -7,7 +7,7 @@
 - 恢复时按[检查点协议](templates.md#检查点工具)核对阶段规则。`pending_renewal=true` 表示仍在等待[重新授权](edge-cases.md#中途重新授权)，恢复任务不会替代用户确认。
 - v3 取消按当前 `generation` 用 `transition` 进入 `cancelled`，结果 `cancelled`。保留代码、状态和日志。`cancel_cleanup.status=pending` 表示收尾待核实。停止派发，等待在途写入结束，按已有授权清理归属明确的测试数据、关闭本任务启动的进程树并核实端口。无法确认时保留待办，后续只处理清理。
 - 清理后执行 `checkpoint.py settle-cancel --root <项目> --task-id <ID>`。输入 `expected_generation`、`summary`（脱敏核实依据）、`cleanup=passed`、`data_cleanup=none`（未写）或 `verified_zero`（回查为零）、`processes=none|exited`、`ports` 数组。若原 HTTP 记录有未清理项，另传 `resolutions`，逐个原标识记录回查结果。工具核对证据和端口并登记结果，保留取消终态。历史取消记录缺少清理字段时人工核实。
-- `legacy_state` 由宿主按 v1 YAML 原格式查询、恢复和取消，写入遵守原有锁、备份、原子替换。工具不迁移或重写。不能安全持久化时留会话并说明限制。
+- 仅支持 v3 检查点状态文件，拒绝旧版状态与越界/符号链接路径；不能安全持久化时留会话并说明限制。
 
 ## 结构化摘要
 
