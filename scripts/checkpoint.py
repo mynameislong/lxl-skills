@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import datetime
 import hashlib
 import json
 import os
@@ -147,7 +146,7 @@ def validate(data, project, folder, verify_sidecars=True):
                 not isinstance(x, str) for x in row["basis"]):
             bad("INVALID_STATE", "Invalid stage evidence basis")
         if "rules_read" in row:
-            flow.stage_rules(row["to"], row["rules_read"])
+            flow.stage_rules(row["to"], row["rules_read"], historical=True)
         if row.get("review_mode") in ("self", "automated"):
             if not flow.local_mode_allowed(data, row.get("from"), row["review_mode"], index):
                 bad("INVALID_STATE", "审查记录与任务风险或阶段不符")
@@ -171,33 +170,6 @@ def validate(data, project, folder, verify_sidecars=True):
     flow.history_ok(data)
 
 
-def _normalize_yaml_types(value):
-    if isinstance(value, dict):
-        return {k: _normalize_yaml_types(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_normalize_yaml_types(v) for v in value]
-    if isinstance(value, datetime.datetime):
-        return value.isoformat().replace("+00:00", "Z")
-    if isinstance(value, datetime.date):
-        return value.isoformat()
-    return value
-
-
-def _loads_yaml_v3(header: str):
-    try:
-        import yaml  # type: ignore
-    except ImportError:
-        bad("INVALID_STATE_FILE",
-            "v3 JSON frontmatter was reformatted to YAML and PyYAML is not installed")
-    try:
-        loaded = yaml.safe_load(header)
-    except Exception as exc:
-        bad("INVALID_STATE_FILE", f"Invalid YAML frontmatter: {exc}")
-    if not isinstance(loaded, dict):
-        bad("INVALID_STATE_FILE", "State frontmatter must decode to an object")
-    return _normalize_yaml_types(loaded)
-
-
 def parse(raw: bytes, task, project, folder, verify_sidecars=True):
     try:
         text = raw.decode("utf-8")
@@ -209,12 +181,8 @@ def parse(raw: bytes, task, project, folder, verify_sidecars=True):
     header = match.group(1)
     legacy = re.search(r"(?m)^state_version:\s*(\d+)\s*$", header)
     if legacy:
-        ver = int(legacy.group(1))
-        if ver != V:
-            bad("UNSUPPORTED_VERSION", f"Unsupported state version: {legacy.group(1)}")
-        data = _loads_yaml_v3(header)
-    else:
-        data = common.loads(header)
+        bad("UNSUPPORTED_VERSION", f"Unsupported state version: {legacy.group(1)}")
+    data = common.loads(header)
     validate(data, project, folder, verify_sidecars=verify_sidecars)
     if data["task_id"] != task:
         bad("TASK_ID_MISMATCH", "Filename and task_id differ")
@@ -301,7 +269,7 @@ def input_json(empty=False):
     if empty and not raw.strip():
         return {}
     try:
-        value = common.loads(raw.decode("utf-8"))
+        value = common.loads(common.decode_stdin_bytes(raw))
     except UnicodeDecodeError as exc:
         bad("INVALID_UTF8", str(exc))
     if not isinstance(value, dict):

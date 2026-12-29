@@ -8,7 +8,7 @@
 
 ## 检查点工具
 
-在技能目录执行 `python scripts/checkpoint.py <操作> --root <项目绝对路径>`，除 `start`/`init`/`status`/`profile` 外加 `--task-id <ID>`；除 `status` 外经 stdin 传单个 UTF-8 JSON 对象。仅退出码 0 且 `ok=true` 才继续；失败保留现场不猜成功。
+在技能目录执行 `python scripts/checkpoint.py <操作> --root <项目绝对路径>`（**禁止**用 `python -c "import lxl_checkpoint"` 直接导入内部模块），除 `start`/`init`/`status`/`profile` 外加 `--task-id <ID>`；除 `status` 外经 stdin 传单个 JSON 对象（推荐 UTF-8）。仅退出码 0 且 `ok=true` 才继续；失败保留现场不猜成功。
 
 - 临时验收脚本放在 `.lxl-skills/evidence/<task_id>/`，在 `service_verify.py run` 顶层传 `"temporary_files":["verify.py"]`。运行前记录文件摘要，交付时透传完整 service_verify 结果。只清理登记且未变化的文件和空目录。
 - `start` 传 `state` 的任务 ID、路线、授权文件及授权摘要，另传 `evidence.requirement_reviewing` 实际复核结论。`authorization_scope.side_effects` 可选声明允许的副作用枚举（`build`、`service_start`、`db_write`、`ddl`、`readonly_only`，缺省沿用默认授权；`readonly_only` 与启服/写库/DDL 互斥，执行器与 `finish` 前置拦截越权副作用）。默认需求版本 1，风险 high，自动采集基线和具体计划路径。后续用返回的 `generation`，`--full-rules` 可取规则全文。
@@ -26,8 +26,10 @@
 {"state":{"task_id":"demo-20261217","route":"L2","verification_goal":"business","acceptance_ids":["AC1"],"review_risk":"normal","authorization_scope":{"files":["src/a.cs"]},"authorization_text":"授权修复分页"},"evidence":{"requirement_reviewing":"核对分页口径和测试范围"}}
 // review（--task-id demo-20261217）
 {"expected_generation":2,"test_code_changed":false,"evidence":{"implementing":{"result":"passed","summary":"修复计数","build":{"command":"dotnet build","exit_code":0,"errors":0}},"reviewing":{"result":"passed","quality":"passed","review_mode":"self","basis":["src/a.cs"],"summary":"自检通过"}}}
-// finish（--task-id demo-20261217；传 service_verify 可自动带入清理/进程/端口/report_sha256）
+// finish（--task-id demo-20261217；无 service_verify 时手动填 cleanup/processes/ports）
 {"expected_generation":4,"evidence":{"verifying":{"result":"passed","review_mode":"automated","summary":"验收通过"}},"business_checks":[{"acceptance_id":"AC1","passed":true,"expected":"3","actual":"总数 3","source":"分页集成测试输出"}],"cleanup":"passed","processes":"exited","ports":[8080],"report":"# 综合报告\n..."}
+// finish 透传 service_verify（直接传 service_verify.py run 输出的 result 对象，自动带入清理/进程/端口与嵌套 report_sha256，无需翻查脚本源码）
+{"expected_generation":4,"evidence":{"verifying":{"result":"passed","review_mode":"automated","summary":"验收通过"}},"service_verify":{"...":"service_verify.py run 输出中的 result 字段原文"},"report":"# 综合报告\n..."}
 ```
 
 ## L1 升级交接
@@ -37,3 +39,9 @@
 ## 状态目录隔离
 
 `.lxl-skills/state/<taskId>.md` 使用排他 `<taskId>.lock` 与原子替换，拒绝越界与符号链接。预授权路径并入 `authorization_scope.files` 并在 `summary` 记录扩展原因。L2 交付合并写入 `.lxl-skills/deliveries/<taskId>.md`，保留本轮及历次重验的清理与不可删除残留记录；关键验收受阻或清理未确认时保留现场并暂停。
+
+## 变更集与测试检测
+
+- **变更基线**：Git 基线纳入扫描范围内已跟踪文件与初始未跟踪文件，Git HEAD 变化时停止；非 Git 按路径和 SHA-256 比较（跳过依赖/缓存/产物与工具内部目录）。状态文件内联保存基线与当前清单并校验数量与摘要。`checkpoint.py check --root <项目> --task-id <任务> --diagnostics` 可只读附加耗时与 `shadow_detection.paths`。
+- **基线未跟踪文件删除**：任务开始前已有的未跟踪文件若被用户明确删除且不在授权范围，用 `ack-baseline-deletion` 校正基线并留审计记录；已跟踪或授权范围内文件必须走正常变更审查。
+- **测试代码变更判定**：只看本任务改动，线索含 `test/`、`tests/`、`spec/`、`__tests__/`、`fixtures/`、`snapshots/`、`*.test.*`、`*.spec.*`、`*_test.*`、`test_*.*` 及测试运行/覆盖配置。L2 有测试变更 `true` 走 `test_preparation`/`test_reviewing`，无变更 `false` 直接正式验收，归属不明 `unknown` 先核实后放行。

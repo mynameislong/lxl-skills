@@ -52,7 +52,7 @@ metadata:
 | L2 调查需求、文档与图片 | [需求调查](references/intake.md)；查 `.lxl-skills/profile.json` 与 `.lxl-skills/knowledge.md`，需保存画像或经验时读 [经验与画像](references/learning.md) |
 | L2 存在业务阻塞 | [提问卡](references/questions.md) |
 | L2 方案与检查点 | [L2](workflows/l2-full.md)、[状态与交付](references/templates.md)、[验证策略](references/platform-adapters.md) |
-| L2 实施 / 审查 / 验收 | 实施读 [编码规范](references/code-quality.md)；审查读 [审查规则](agents/reviewer.md)、[变更检测](references/change-detection.md)、[审查表](references/review-tables.md)；验收读 [验收规则](agents/verifier.md)、[测试结果](references/test-report.md) |
+| L2 实施 / 审查 / 验收 | 实施与审查读 [审查与编码规范](agents/reviewer.md)（变更检测见 [状态与交付](references/templates.md#变更集与测试检测)）；验收读 [验收规则](agents/verifier.md)、[测试结果](references/test-report.md) |
 
 ## 减少无效往返与 Windows 纪律
 

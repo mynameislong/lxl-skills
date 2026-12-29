@@ -110,9 +110,8 @@ def main():
                 if out["result"] != "passed" or out["passed"] != len(suite["cases"]):
                     raise RuntimeError(out)
                 return out["diagnostics"]["transport"]
-            for mode in ("curl", "auto"):
-                suite["transport"] = mode
-                result[mode] = sample(n, batch)
+            suite["transport"] = "curl"
+            result["curl"] = sample(n, batch)
             suite.update(task_id="large", report=".lxl-skills/deliveries/large.md",
                          cases=[dict(case, id="large", path="/large", extract={"id": "data.id"},
                                      expected={"status": 200, "json_equals": {"items.29999.orderNo": "SO-0142"}})])

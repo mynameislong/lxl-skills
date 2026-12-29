@@ -6,8 +6,6 @@ import argparse
 import uuid
 import hashlib
 import heapq
-import http.client
-import socket
 import json
 import os
 import re
@@ -24,16 +22,16 @@ from pathlib import Path
 from urllib.parse import urlsplit, parse_qsl, unquote
 
 if __package__:
-    from .lxl_checkpoint import common, evidence, deadlines
+    from .lxl_checkpoint import common, evidence
     from .lxl_checkpoint.verification import evaluate_expected, json_equal, json_path, pending_cleanup, validate_expected
 else:
-    from lxl_checkpoint import common, evidence, deadlines
+    from lxl_checkpoint import common, evidence
     from lxl_checkpoint.verification import evaluate_expected, json_equal, json_path, pending_cleanup, validate_expected
 
 MODES = {"read_only", "write_isolated", "shared_fixture", "dependent"}
 ID = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 TEMPLATE = re.compile(r"\{\{([A-Za-z0-9_-]{1,80})\.([A-Za-z0-9_-]{1,80})\}\}")
-SECRET_HEADERS = {"authorization", "proxy-authorization", "cookie", "set-cookie"}
+SECRET_HEADERS = common.SECRET_HEADERS
 SECRET_VAR_HINTS = ("token", "secret", "password", "passwd", "cookie", "apikey", "api_key", "authorization")
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 CONFIG_NAME_RE = re.compile(
@@ -79,7 +77,7 @@ def bad(code, message):
 
 def load_input(path):
     try:
-        text = sys.stdin.buffer.read().decode("utf-8-sig") if path == "-" else Path(path).read_text(encoding="utf-8-sig")
+        text = common.decode_stdin_bytes(sys.stdin.buffer.read()) if path == "-" else Path(path).read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
         bad("INPUT_READ_FAILED", str(exc))
     try:
@@ -132,11 +130,7 @@ def project_path(root, value, field, allow_missing=False):
 
 
 def redact(text, secrets):
-    result = text
-    for secret in secrets:
-        if secret:
-            result = result.replace(secret, "[REDACTED]")
-    return result
+    return common.redact_secrets(text, secrets)
 
 
 def template_refs(value):
@@ -390,8 +384,8 @@ def validate_plan(suite, *, allow_large=False):
         if type(timeout) is not int or not 1 <= timeout <= 300:
             bad("INVALID_CASE", "超时必须为 1～300 秒")
     # 整批先排除循环依赖，避免已执行写入后才发现计划不可执行。
-    if suite.get("transport", "curl") not in ("curl", "auto"):
-        bad("INVALID_SUITE", "transport 必须为 curl 或 auto")
+    if suite.get("transport", "curl") != "curl":
+        bad("INVALID_SUITE", "transport 仅支持 curl")
     order = serial_order(cases)
     # 校验业务用例之间的变量引用必须来自前置依赖且已声明 extract。
     def ancestors(cid):
@@ -659,46 +653,6 @@ def run_case(executable, suite, case, deadline, extra_secrets=None):
         return row
 
 
-def transport_reason(suite, case):
-    if case["id"] in suite.get("_cleanup_ids", ()):
-        return "cleanup"
-    if suite.get("transport") != "auto":
-        return "curl_required"
-    if case["mode"] != "read_only" or case["method"] != "GET":
-        return "method_or_mode"
-    if case.get("headers") or case.get("body") is not None:
-        return "headers_or_body"
-    if case.get("depends_on") or case.get("extract"):
-        return "dependencies_or_extract"
-    return "target_or_options"
-
-
-def local_read(suite, case):
-    """仅显式选择 auto 的简单本机查询走短路径；复杂传输契约保留 curl。"""
-    if (suite.get("transport") != "auto" or case["mode"] != "read_only" or case["method"] != "GET"
-            or case.get("headers") or case.get("body") is not None or case.get("depends_on")
-            or case.get("extract") or "exit_code" in case["expected"] or suite.get("noproxy") is False
-            or not re.fullmatch(r"/[A-Za-z0-9_./?=&%+-]*", case["path"]) or ".." in case["path"]):
-        return False
-    return bool(re.fullmatch(r"http://(?:127[.]0[.]0[.]1|\[::1\])(?::[0-9]+)?/?", suite["base_url"]))
-
-
-def read_http(url, timeout):
-    # 限制整个请求时长，不能让持续滴入的正文无限延长读取窗口。
-    target = urlsplit(url)
-    connection = http.client.HTTPConnection(target.hostname, target.port, timeout=timeout)
-    try:
-        with deadlines.deadline(timeout) as register:
-            connection.connect()
-            register(connection.sock)
-            connection.request("GET", target.path + ("?" + target.query if target.query else ""),
-                               headers={"Accept": "*/*", "Connection": "close"})
-            with connection.getresponse() as response:
-                return response.status, response.read().decode("utf-8", errors="replace")
-    finally:
-        connection.close()
-
-
 def _execute_case(executable, suite, case, deadline, extra_secrets=None):
     started = time.perf_counter()
     body_text = request_body(case)
@@ -708,23 +662,18 @@ def _execute_case(executable, suite, case, deadline, extra_secrets=None):
     if remaining <= 0:
         return skipped_case(case, "整批超时")
     timeout = case.get("timeout_seconds", suite.get("timeout_seconds", 15))
-    native = local_read(suite, case) and case["id"] not in suite.get("_cleanup_ids", ())
     try:
-        if native:
-            status, raw_body = read_http(suite["base_url"].rstrip("/") + case["path"], min(timeout, remaining))
-            exit_code, stderr = 0, ""
-        else:
-            result = subprocess.run(command, capture_output=True, check=False,
-                                    input=body_text.encode("utf-8") if body_text is not None else None,
-                                    timeout=min(timeout + 5, remaining))
-            exit_code = result.returncode
-            # 最后一行由 curl 写入，保留响应正文自身的换行和空白。
-            raw, separator, code = result.stdout.rpartition(b"\n")
-            status = int(code) if separator and code.isdigit() else None
-            raw_body = (raw if separator else result.stdout).decode("utf-8", errors="replace")
-            stderr = _decode_output(result.stderr).strip()
-            # 完整正文仍供断言；进入 JSON 解析前释放 curl 字节及切片副本。
-            del raw, result
+        result = subprocess.run(command, capture_output=True, check=False,
+                                input=body_text.encode("utf-8") if body_text is not None else None,
+                                timeout=min(timeout + 5, remaining))
+        exit_code = result.returncode
+        # 最后一行由 curl 写入，保留响应正文自身的换行和空白。
+        raw, separator, code = result.stdout.rpartition(b"\n")
+        status = int(code) if separator and code.isdigit() else None
+        raw_body = (raw if separator else result.stdout).decode("utf-8", errors="replace")
+        stderr = _decode_output(result.stderr).strip()
+        # 完整正文仍供断言；进入 JSON 解析前释放 curl 字节及切片副本。
+        del raw, result
     except subprocess.TimeoutExpired:
         exit_code = -1
         status = None
@@ -777,7 +726,7 @@ def _execute_case(executable, suite, case, deadline, extra_secrets=None):
     metadata = {
         "case_id": case["id"],
         "mode": case["mode"],
-        "transport": "python-http" if native else "curl",
+        "transport": "curl",
         "command": display_command(command, secrets, headers),
         "request_body": safe_request,
         "status": status,
@@ -1618,12 +1567,8 @@ def _execute_locked(root, suite, report_path, marker, details, export_suite, dia
     if diagnostics:
         from collections import Counter
         transport = Counter(row.get("transport", "unavailable") for row in results + cleanup_results)
-        reasons = Counter()
-        for case, row in zip(suite["cases"] + suite.get("cleanup", []), results + cleanup_results, strict=True):
-            if row.get("transport") == "curl":
-                reasons[transport_reason(suite, case)] += 1
         response["diagnostics"] = {
-            "transport": dict(transport), "curl_reasons": dict(reasons),
+            "transport": dict(transport),
             "timing_ms": {
                 "preparation": round((prepared - started) * 1000, 3),
                 "validation": round((validated - prepared) * 1000, 3),

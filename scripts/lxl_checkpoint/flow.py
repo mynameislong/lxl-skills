@@ -32,13 +32,20 @@ for stage in RECONFIRM_STAGES:
     FLOW[stage, "awaiting_confirmation"] = "needs_confirmation"
 REQUIRED_RULES = {
     "requirement_reviewing": {"references/intake.md", "references/templates.md"},
-    "implementing": {"references/code-quality.md"},
-    "reviewing": {"agents/reviewer.md", "references/change-detection.md",
-                  "references/code-quality.md", "references/review-tables.md"},
+    "implementing": {"agents/reviewer.md"},
+    "reviewing": {"agents/reviewer.md", "references/templates.md"},
     "test_preparation": {"agents/reviewer.md", "references/test-report.md"},
     "test_reviewing": {"agents/reviewer.md", "references/test-report.md"},
     "verifying": {"agents/verifier.md", "references/platform-adapters.md",
                   "references/test-report.md"},
+    "completed": {"references/templates.md", "references/test-report.md",
+                  "references/learning.md"},
+}
+# 文档合并前已落盘的完整规则集合，仅用于读取历史阶段记录。
+LEGACY_REQUIRED_RULES = {
+    "implementing": {"references/code-quality.md"},
+    "reviewing": {"agents/reviewer.md", "references/change-detection.md",
+                  "references/code-quality.md", "references/review-tables.md"},
     "completed": {"references/templates.md", "references/review-tables.md",
                   "references/test-report.md", "references/learning.md"},
 }
@@ -54,7 +61,7 @@ STAGE_CONTRACTS = {
     "verifying": "按 appsettings.json 核对目标，复用或启动本任务实例，自动执行获准命令和真实 curl；HTTP 200 不等于业务通过。",
     "completed": "核对审查表、测试结果、未验证项、风险和清理结果，L1 会话交付，L2 合并为一份综合报告；关键验收受阻不得完成。",
 }
-def stage_rules(target, value, required=False):
+def stage_rules(target, value, required=False, *, historical=False):
     expected = REQUIRED_RULES.get(target, set())
     if value is None:
         if required and expected:
@@ -64,6 +71,8 @@ def stage_rules(target, value, required=False):
             or len(value) != len(set(value))):
         bad("INVALID_RULES_READ", "rules_read must be a unique string list")
     actual = set(value)
+    if historical and actual == LEGACY_REQUIRED_RULES.get(target):
+        return value
     if actual - expected:
         bad("INVALID_RULES_READ", f"Unrecognized required rules: {sorted(actual - expected)}")
     if expected - actual:

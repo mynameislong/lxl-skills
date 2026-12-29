@@ -1,5 +1,6 @@
 """检查点共用的输入、路径与锁校验。"""
 import json
+import locale
 import os
 import re
 import stat
@@ -10,6 +11,50 @@ from pathlib import Path
 TASK = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
 SHA = re.compile(r"^[0-9a-f]{64}$")
 REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+SECRET_HEADERS = {"authorization", "proxy-authorization", "cookie", "set-cookie"}
+SENSITIVE_KEY_HINTS = (
+    "password", "passwd", "pwd", "secret", "token", "apikey", "api_key",
+    "authorization", "cookie", "accesskey", "privatekey", "clientsecret",
+    "jwtkey", "signingkey", "certpass", "encryptkey", "refreshtoken",
+    "refresh_token",
+)
+CONN_SECRET_RE = re.compile(
+    r"(?i)(\b(?:password|pwd|secret|token|apikey|api_key|requirepass|accountkey|accesskey)\s*=\s*)([^;,\s\"']+)"
+)
+URI_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)")
+AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{6,})")
+JSON_SECRET_RE = re.compile(
+    r'(?i)("([^"]*(?:password|passwd|pwd|secret|token|apikey|api_key|authorization|cookie|accesskey|privatekey|clientsecret|jwtkey|signingkey|certpass|encryptkey|refreshtoken|refresh_token)[^"]*)"\s*:\s*")((?:\\.|[^"\\])*)(")'
+)
+
+
+def mask_string(value: str, key: str = "") -> str:
+    low = key.lower()
+    if any(hint in low for hint in SENSITIVE_KEY_HINTS):
+        return "***"
+    masked = CONN_SECRET_RE.sub(r"\1***", value)
+    masked = URI_CRED_RE.sub(r"\1***\3", masked)
+    masked = AUTH_SCHEME_RE.sub(r"\1 ***", masked)
+    return masked
+
+
+def redact_secrets(text: str, secrets, replacement: str = "[REDACTED]", min_len: int = 1) -> str:
+    if not text:
+        return text
+    result = text
+    for secret in secrets or ():
+        if secret and len(secret) >= min_len:
+            result = result.replace(secret, replacement)
+    return result
+
+
+def redact_text(text: str, extra_secrets=None) -> str:
+    """对命令输出、日志尾部与响应预览做统一脱敏（仅用于展示，不改变断言原文）。"""
+    if not text:
+        return text
+    masked = redact_secrets(text, extra_secrets, replacement="***", min_len=2)
+    masked = JSON_SECRET_RE.sub(r"\1***\4", masked)
+    return mask_string(masked)
 class StateError(Exception):
     def __init__(self, code, message):
         self.code = code
@@ -41,6 +86,20 @@ def loads(text):
         raise
     except (json.JSONDecodeError, UnicodeError) as exc:
         bad("INVALID_JSON", str(exc))
+
+
+def decode_stdin_bytes(raw: bytes) -> str:
+    """优先按 UTF-8（含 BOM）解码 stdin；Windows 非 UTF-8 管道输入回退系统代码页。"""
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        if os.name != "nt":
+            raise
+        # getencoding 保留系统代码页，不受 PYTHONUTF8 或 -X utf8 影响。
+        enc = locale.getencoding()
+        if enc.lower().replace("_", "-") in ("utf-8", "utf8"):
+            raise
+        return raw.decode(enc)
 
 
 def is_link(info):

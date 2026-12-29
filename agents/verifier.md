@@ -3,6 +3,7 @@
 L1 和普通 L2 由主 Agent 调用测试工具，高风险或风险不明的 L2 由独立 Verifier 执行。复用已核实的接口位置、环境、数据来源和验收条件，批量读取缺失信息。达到验收标准后立即返回。
 
 **工具与用例纪律**：
+- 优先复用 `.lxl-skills/profile.json` 中已核实的启动命令、端口、`ready_url`、`auth_hint` 与 `notes`；禁止为已记录的项目常识重复全仓普查鉴权/中间件/响应结构。
 - 读文件和搜代码优先使用宿主原生 `Read`（按行段局部读）、`Grep`、`Glob`；**Windows 下严禁用 Bash 跑 `grep`/`sed`/`cat`/`head`/`ls`/`find`**。
 - 直接用 `python scripts/service_verify.py template --mode l2` 获取最小配置骨架，**禁止逐段通读 `scripts/*.py` 源码**；若服务无 HTTP 物理删除接口（如 POST-RPC 项目需 SQL 清理），直接在 `service_verify.py` 外层配置 `cleanup_cmd`（末行输出 `{"remaining":0}`），嵌套 `http_suite` 自动豁免内层 HTTP 删除契约；也可在 `cleanup_contract` 中使用 `verify_method: "POST"` + `verify_body` 回查。
 - **收尾职责边界**：L2 开发任务（存在 `.lxl-skills/state/<taskId>.md` 检查点）的独立 Verifier 只负责跑通验收并回传结论、`service_verify` 摘要与 `report_sha256`，**严禁调用 `checkpoint.py finish-test`**（由主 Agent 统一调 `checkpoint.py finish` 收尾）；`finish-test` 仅用于无开发检查点的独立 `/lxl-skills test` 任务。

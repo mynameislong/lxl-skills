@@ -28,21 +28,11 @@ else:
     from lxl_checkpoint.process_tree import start_service, stop_service, run_managed
     from lxl_checkpoint.verification import evaluate_expected, json_equal, json_path as dot_lookup, validate_expected
 
-SENSITIVE_KEY_HINTS = (
-    "password", "passwd", "pwd", "secret", "token", "apikey", "api_key",
-    "authorization", "cookie", "accesskey", "privatekey", "clientsecret",
-    "jwtkey", "signingkey", "certpass", "encryptkey", "refreshtoken",
-    "refresh_token",
-)
-SECRET_HEADERS = {"authorization", "proxy-authorization", "cookie", "set-cookie"}
-CONN_SECRET_RE = re.compile(
-    r"(?i)(\b(?:password|pwd|secret|token|apikey|api_key|requirepass|accountkey|accesskey)\s*=\s*)([^;,\s\"']+)"
-)
-URI_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)")
-AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{6,})")
-JSON_SECRET_RE = re.compile(
-    r'(?i)("([^"]*(?:password|passwd|pwd|secret|token|apikey|api_key|authorization|cookie|accesskey|privatekey|clientsecret|jwtkey|signingkey|certpass|encryptkey|refreshtoken|refresh_token)[^"]*)"\s*:\s*")((?:\\.|[^"\\])*)(")'
-)
+SECRET_HEADERS = common.SECRET_HEADERS
+SENSITIVE_KEY_HINTS = common.SENSITIVE_KEY_HINTS
+AUTH_SCHEME_RE = common.AUTH_SCHEME_RE
+mask_string = common.mask_string
+redact_text = common.redact_text
 
 
 class VerifyError(Exception):
@@ -131,29 +121,6 @@ def strip_jsonc(text: str) -> str:
         res.append(ch)
         j += 1
     return "".join(res)
-
-
-def mask_string(value: str, key: str = "") -> str:
-    low = key.lower()
-    if any(hint in low for hint in SENSITIVE_KEY_HINTS):
-        return "***"
-    masked = CONN_SECRET_RE.sub(r"\1***", value)
-    masked = URI_CRED_RE.sub(r"\1***\3", masked)
-    masked = AUTH_SCHEME_RE.sub(r"\1 ***", masked)
-    return masked
-
-
-def redact_text(text: str, extra_secrets: list[str] | None = None) -> str:
-    """对命令输出、日志尾部与响应预览做统一脱敏（仅用于展示，不改变断言原文）。"""
-    if not text:
-        return text
-    masked = text
-    for secret in extra_secrets or ():
-        if secret and len(secret) >= 2:
-            masked = masked.replace(secret, "***")
-    masked = JSON_SECRET_RE.sub(r"\1***\4", masked)
-    masked = mask_string(masked)
-    return masked
 
 
 def _collect_secret_headers(headers: dict | None) -> list[str]:
@@ -252,7 +219,12 @@ def parse_ports(raw_ports) -> list[int]:
     if isinstance(raw_ports, str):
         items = [x.strip() for x in raw_ports.split(",") if x.strip()]
     elif isinstance(raw_ports, list):
-        items = raw_ports
+        items = []
+        for elem in raw_ports:
+            if isinstance(elem, str):
+                items.extend(x.strip() for x in elem.split(",") if x.strip())
+            else:
+                items.append(elem)
     else:
         bad("INVALID_PORTS", "ports 必须是整数列表或逗号分隔字符串")
     ports = []
@@ -269,7 +241,19 @@ def parse_ports(raw_ports) -> list[int]:
 
 
 def op_check_ports(args):
-    ports = parse_ports(args.ports)
+    combined = []
+    if getattr(args, "ports", None) is not None:
+        if isinstance(args.ports, list):
+            combined.extend(args.ports)
+        else:
+            combined.append(args.ports)
+    if getattr(args, "port_args", None):
+        combined.extend(args.port_args)
+    if not combined:
+        bad("INVALID_PORTS", "必须通过 --ports 或位置参数提供端口，如 --ports 15019,17019")
+    ports = parse_ports(combined)
+    if not ports:
+        bad("INVALID_PORTS", "ports 不能为空")
     statuses = [inspect_port(p) for p in ports]
     occupied = [s["port"] for s in statuses if s["listening"]]
     return {
@@ -283,7 +267,7 @@ def op_check_ports(args):
 
 def load_json_input(path: str) -> dict:
     try:
-        raw = sys.stdin.buffer.read().decode("utf-8-sig") if path == "-" else Path(path).read_text(encoding="utf-8-sig")
+        raw = common.decode_stdin_bytes(sys.stdin.buffer.read()) if path == "-" else Path(path).read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
         bad("INPUT_READ_FAILED", str(exc))
     try:
@@ -1392,7 +1376,8 @@ def main():
     p_cfg.add_argument("--key", help="点分路径提取局部字段，如 pgsqlConns.0.schemas")
 
     p_ports = sub.add_parser("check-ports", help="检查本机 TCP 端口占用与释放状态")
-    p_ports.add_argument("--ports", required=True, help="逗号分隔端口，如 15019,17019")
+    p_ports.add_argument("port_args", nargs="*", help="端口列表，支持空格或逗号分隔，如 15019 17019 或 15019,17019")
+    p_ports.add_argument("--ports", nargs="+", help="端口列表，支持逗号或空格分隔，如 15019,17019 或 15019 17019")
 
     p_run = sub.add_parser("run", help="一站式启服、探活、验收、清理、停服与端口释放核验")
     p_run.add_argument("--input", required=True, help="JSON 文件路径或 -（stdin）")

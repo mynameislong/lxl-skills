@@ -5,8 +5,6 @@ CHANGELOG.md
 agents/openai.yaml
 agents/reviewer.md
 agents/verifier.md
-references/change-detection.md
-references/code-quality.md
 references/database-schema.md
 references/database-postgresql.md
 references/edge-cases.md
@@ -38,4 +36,3 @@ scripts/selftest.py
 scripts/package.txt
 references/questions.md
 references/task-control.md
-references/review-tables.md

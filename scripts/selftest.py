@@ -441,6 +441,73 @@ def test_lite_storage():
         assert [p.name for p in (project / ".lxl-skills").rglob("*") if p.is_file()] == ["lite.md"]
 
 
+def test_legacy_stage_rules_history():
+    from lxl_checkpoint import common, flow
+
+    legacy_rules = {
+        "implementing": ["references/code-quality.md"],
+        "reviewing": ["agents/reviewer.md", "references/change-detection.md",
+                      "references/code-quality.md", "references/review-tables.md"],
+        "completed": ["references/templates.md", "references/review-tables.md",
+                      "references/test-report.md", "references/learning.md"],
+    }
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp)
+        task = "legacy-rules"
+        write(project / "a.txt", "baseline")
+        init_task(project, task, ["a.txt"], route="L1")
+        transition(project, task, 0, "requirement_reviewing", "passed")
+        transition(project, task, 1, "implementing", "passed")
+        state_file = project / ".lxl-skills/state" / f"{task}.md"
+        for stage in ("implementing", "reviewing", "completed"):
+            text = state_file.read_text(encoding="utf-8")
+            header, body = text[4:].split("\n---\n", 1)
+            data = json.loads(header)
+            assert data["status"] == stage
+            assert set(data["stage_evidence"][-1]["rules_read"]) == flow.REQUIRED_RULES[stage]
+            # 模拟合并规则文档前已落盘的历史记录，读取和续办都须保留原文。
+            data["stage_evidence"][-1]["rules_read"] = legacy_rules[stage]
+            write(state_file, "---\n" + json.dumps(data) + "\n---\n" + body)
+            previous = state_file.read_bytes()
+            for operation in ("status", "check"):
+                assert checkpoint(project, operation, task)["result"]["status"] == stage
+                assert state_file.read_bytes() == previous
+            try:
+                flow.stage_rules(stage, legacy_rules[stage])
+            except common.StateError as exc:
+                assert exc.code == "INVALID_RULES_READ"
+            else:
+                raise AssertionError("新阶段不能使用旧规则集合")
+            if stage == "implementing":
+                write(project / "a.txt", "changed")
+                transition(project, task, 2, "reviewing", "passed", ["a.txt"],
+                           changes={"test_code_changed": False})
+            elif stage == "reviewing":
+                transition(project, task, 3, "verifying", "passed", ["a.txt"])
+                transition(project, task, 4, "completed", "passed")
+            current_header = state_file.read_text(encoding="utf-8")[4:].split("\n---\n", 1)[0]
+            assert json.loads(current_header)["stage_evidence"][:len(data["stage_evidence"])] == data["stage_evidence"]
+
+        # 历史兼容仅接受完整的已知集合，缺项、重复、未知路径和混合新旧规则均拒绝。
+        for invalid in ([], legacy_rules["completed"][:-1],
+                        legacy_rules["completed"] + [legacy_rules["completed"][0]],
+                        legacy_rules["completed"] + ["references/unknown.md"]):
+            data["stage_evidence"][-1]["rules_read"] = invalid
+            write(state_file, "---\n" + json.dumps(data) + "\n---\n" + body)
+            error = checkpoint(project, "check", task, expect_ok=False)["error"]
+            assert error["code"] in ("INVALID_RULES_READ", "MISSING_REQUIRED_RULES"), error
+        for stage, legacy in legacy_rules.items():
+            mixed = sorted(set(legacy) | flow.REQUIRED_RULES[stage])
+            if set(mixed) == set(legacy):
+                continue
+            try:
+                flow.stage_rules(stage, mixed, historical=True)
+            except common.StateError as exc:
+                assert exc.code == "INVALID_RULES_READ"
+            else:
+                raise AssertionError("历史记录不能混用新旧规则")
+
+
 def test_manifest_tamper_is_rejected():
     with tempfile.TemporaryDirectory() as temp:
         project = Path(temp)
@@ -486,20 +553,23 @@ def test_auto_transport_and_interrupted_delivery():
             suite = dict(task_id="auto-check", requirement_revision=1, config_source="appsettings.json",
                          report=".lxl-skills/deliveries/auto-check.md", base_url=f"http://127.0.0.1:{server.server_port}")
             report = root / suite["report"]
-            for mode in ("curl", "auto"):
-                for path, verdict in (("/error", "failed"), ("/ok", "passed")):
-                    task = "auto-check" if path == "/ok" else "auto-error"
-                    suite.update(transport=mode, cases=[dict(case, path=path)], task_id=task,
-                                 report=f".lxl-skills/deliveries/{task}.md")
-                    report = root / suite["report"]
-                    out = http.execute(root, {"suite": suite}, details=True)
-                    assert out["result"] == out["cases"][0]["result"] == verdict, out
-                    body = report.read_text(encoding="utf-8")
-                    assert "SO-0142" in body and ("python-http" in body) == (mode == "auto")
-                    assert ("500" if path == "/error" else "200") in body
-            assert hits == ["/error", "/ok"] * 2
-            assert not http.local_read(suite, dict(case, headers={"Accept": "application/json"}))
-            assert not http.local_read(suite, dict(case, method="POST", mode="write_isolated"))
+            for path, verdict in (("/error", "failed"), ("/ok", "passed")):
+                task = "auto-check" if path == "/ok" else "auto-error"
+                suite.update(transport="curl", cases=[dict(case, path=path)], task_id=task,
+                             report=f".lxl-skills/deliveries/{task}.md")
+                report = root / suite["report"]
+                out = http.execute(root, {"suite": suite}, details=True)
+                assert out["result"] == out["cases"][0]["result"] == verdict, out
+                body = report.read_text(encoding="utf-8")
+                assert "SO-0142" in body and "curl" in body
+                assert ("500" if path == "/error" else "200") in body
+            assert hits == ["/error", "/ok"]
+            try:
+                http.execute(root, {"suite": dict(suite, transport="auto")})
+            except http.SuiteError as exc:
+                assert exc.code == "INVALID_SUITE"
+            else:
+                raise AssertionError("已移除的 auto transport 未被拒绝")
             # 用户提供的 Markdown 折叠块不应被识别成用例。
             suite["delivery"] = "说明" + chr(10) + "<details><summary>备注</summary>正文</details>"
             out = http.execute(root, {"suite": suite})
@@ -1716,27 +1786,11 @@ def test_status_overview_and_profile():
         assert stale_prof["missing_configs"] == ["appsettings.json"]
 
 
-def test_yaml_reformatted_v3_state():
-    import yaml
+def test_unsupported_state_version_rejected():
     with tempfile.TemporaryDirectory() as temp:
         project = Path(temp).resolve()
-        write(project / "a.txt", "hello")
-        task = "yaml-reformat"
-        state = dict(task_id=task, route="L1",
-                     authorization_scope={"files": ["a.txt"]}, authorization_text="测试 YAML 容错")
-        res = checkpoint(project, "start", payload=dict(state=state, evidence=dict(
-            authorized="已授权", requirement_reviewing="已复核")))["result"]
-        state_file = project / ".lxl-skills/state" / f"{task}.md"
-        text = state_file.read_text(encoding="utf8")
-        _, header, body = text.split("---", 2)
-        data = json.loads(header)
-        yaml_text = "---\n" + yaml.safe_dump(data, allow_unicode=True, sort_keys=False) + "---" + body
-        state_file.write_text(yaml_text, encoding="utf8")
-        checked = checkpoint(project, "check", task)["result"]
-        assert checked["task_id"] == task and checked["generation"] == res["generation"]
-        # 确认 legacy v2 仍被明确拒绝
-        state_file.write_text("---\nstate_version: 2\ntask_id: yaml-reformat\n---\n", encoding="utf8")
-        err = checkpoint(project, "check", task, expect_ok=False)["error"]
+        write(project / ".lxl-skills/state/legacy-v2.md", "---\nstate_version: 2\ntask_id: legacy-v2\n---\n")
+        err = checkpoint(project, "check", "legacy-v2", expect_ok=False)["error"]
         assert err["code"] == "UNSUPPORTED_VERSION"
 
 
@@ -3908,12 +3962,60 @@ def test_dotnet_env_and_junction_guards():
                 os.environ["DOTNET_ENVIRONMENT"] = old_dot
 
 
+def test_stdin_windows_encoding_and_check_ports_formats():
+    import socket
+    from unittest.mock import patch
+    from lxl_checkpoint import common as ck_common
+
+    sample = json.dumps({"note": "模具台账订单编号"}, ensure_ascii=False)
+    assert ck_common.decode_stdin_bytes(sample.encode("utf-8-sig")) == sample
+    gbk_bytes = sample.encode("gbk")
+    with (patch.object(ck_common.os, "name", "nt"),
+          patch.object(ck_common.locale, "getencoding", return_value="cp936"),
+          patch.object(ck_common.locale, "getpreferredencoding", return_value="utf-8")):
+        assert ck_common.decode_stdin_bytes(gbk_bytes) == sample
+        assert ck_common.decode_stdin_bytes(sample.encode("utf-8")) == sample
+    with (patch.object(ck_common.os, "name", "nt"),
+          patch.object(ck_common.locale, "getencoding", return_value="utf-8")):
+        try:
+            ck_common.decode_stdin_bytes(gbk_bytes)
+        except UnicodeDecodeError:
+            pass
+        else:
+            raise AssertionError("系统代码页为 UTF-8 时不能猜测 GBK 编码")
+    with patch.object(ck_common.os, "name", "posix"):
+        try:
+            ck_common.decode_stdin_bytes(gbk_bytes)
+        except UnicodeDecodeError:
+            pass
+        else:
+            raise AssertionError("非 Windows 环境不应回退 GBK 解码")
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s1, socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s2:
+        s1.bind(("127.0.0.1", 0))
+        s2.bind(("127.0.0.1", 0))
+        p1, p2 = s1.getsockname()[1], s2.getsockname()[1]
+
+    for argv in (
+        ["check-ports", "--ports", f"{p1},{p2}"],
+        ["check-ports", "--ports", str(p1), str(p2)],
+        ["check-ports", str(p1), str(p2)],
+    ):
+        res = service_verify(argv)["result"]
+        assert res["ports"] == [p1, p2] and res["all_released"] is True, (argv, res)
+
+    err = service_verify(["check-ports"], expect_ok=False)
+    assert err["error"]["code"] == "INVALID_PORTS", err
+
+
 def main():
     # Windows CI 默认 cp1252，打印中文失败信息会二次崩溃并掩盖真因。
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     tests = [
+        test_legacy_stage_rules_history,
+        test_stdin_windows_encoding_and_check_ports_formats,
         test_git_bash_install_arguments,
         test_launch_profile_endpoints,
         test_dotnet_launch_options,
@@ -3953,7 +4055,7 @@ def main():
         test_http_extract_and_cleanup,
         test_http_base_suite_and_export,
         test_status_overview_and_profile,
-        test_yaml_reformatted_v3_state,
+        test_unsupported_state_version_rejected,
         test_lock_recovery,
         test_changed_verification,
         test_reauthorization,

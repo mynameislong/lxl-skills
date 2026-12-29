@@ -6,7 +6,7 @@ import stat
 import subprocess
 from pathlib import Path, PurePosixPath
 
-from .common import SHA, StateError, bad, is_link, link, loads, read_regular, relative
+from .common import SHA, StateError, bad, is_link, link, relative
 
 INTERNAL = {".git", ".hg", ".svn", ".lxl-skills"}
 SKIP_DIRS = {".git", ".hg", ".svn", ".lxl-skills", "node_modules", ".venv", "venv",
@@ -48,27 +48,9 @@ def changed(old, new):
     return sorted(path for path in old.keys() | new.keys() if old.get(path) != new.get(path))
 
 
-def expected_manifest_name(task, kind, generation=None):
-    if kind == "baseline":
-        return f"{task}.baseline.manifest.json"
-    if kind == "current" and type(generation) is int and generation >= 0:
-        return f"{task}.g{generation:06d}.manifest.json"
-    bad("INVALID_MANIFEST_META", "Invalid manifest kind or generation")
-
-
 def manifest_meta(value, task, kind):
-    if (not isinstance(value, dict) or not {"sha256", "count"} <= value.keys()
-            or ("entries" in value) == ("file" in value)):
+    if not isinstance(value, dict) or not {"sha256", "count", "entries"} <= value.keys():
         bad("INVALID_MANIFEST_META", f"Missing {kind} manifest metadata")
-    if "entries" not in value:
-        name = relative(value["file"])
-        expected_name = (
-            expected_manifest_name(task, "baseline")
-            if kind == "current" and value.get("generation") == 0
-            else expected_manifest_name(task, kind, value.get("generation"))
-        )
-        if "/" in name or name != expected_name:
-            bad("INVALID_MANIFEST_META", f"Invalid {kind} manifest filename")
     if not isinstance(value["sha256"], str) or not SHA.fullmatch(value["sha256"]):
         bad("INVALID_MANIFEST_META", f"Invalid {kind} manifest digest")
     if type(value["count"]) is not int or value["count"] < 0:
@@ -79,32 +61,10 @@ def manifest_meta(value, task, kind):
 
 
 def verify_manifest_file(folder, meta, task, kind, parse=False, cache=None):
-    if "entries" in meta:
-        value = manifest(meta["entries"], kind)
-        if len(value) != meta["count"] or hashlib.sha256(_canonical_bytes(value)).hexdigest() != meta["sha256"]:
-            bad("MANIFEST_TAMPERED", f"{kind} 清单校验失败")
-        return value if parse else None
-    path = folder / meta["file"]
-    if cache is not None and path in cache:
-        raw = cache[path]
-    else:
-        raw = read_regular(path, "MANIFEST_FILE_UNAVAILABLE")
-        if cache is not None:
-            cache[path] = raw
-    if hashlib.sha256(raw).hexdigest() != meta["sha256"]:
-        bad("MANIFEST_TAMPERED", f"{kind} manifest digest differs")
-    if not parse:
-        return None
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        bad("MANIFEST_INVALID_UTF8", str(exc))
-    value = manifest(loads(text), f"{kind}_manifest")
-    if len(value) != meta["count"]:
-        bad("MANIFEST_COUNT_MISMATCH", f"{kind} manifest count differs")
-    if hashlib.sha256(_canonical_bytes(value)).hexdigest() != meta["sha256"]:
-        bad("MANIFEST_TAMPERED", f"{kind} canonical digest differs")
-    return value
+    value = manifest(meta["entries"], kind)
+    if len(value) != meta["count"] or hashlib.sha256(_canonical_bytes(value)).hexdigest() != meta["sha256"]:
+        bad("MANIFEST_TAMPERED", f"{kind} 清单校验失败")
+    return value if parse else None
 
 
 def inline_manifest(value, generation=None):

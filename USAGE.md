@@ -33,7 +33,7 @@ $lxl-skills analyze 比对当前目录全部 Markdown 和附件图片，列出�
 | `resume [taskId]`、`cancel [taskId]` | 按[任务控制](references/task-control.md)续办或取消。多个任务先选 ID，取消保留代码和记录，清理本任务资源 |
 | `evolve` | 审阅、合并或归档待审经验与回归用例草案（详见[经验与画像](references/learning.md)） |
 
-指定模式优先，省略时先只读调查。提问、确认和分流按唯一规则[提问卡](references/questions.md)执行；L1/L2 的流程细节见 [L1](workflows/l1-lite.md) 与 [L2](workflows/l2-full.md)。完整方案确认后再实施。L1 默认免检查点，会话记录基线、验收与交付证据。L2-normal 与 L2-high 在 `.lxl-skills/state/<taskId>.md` 保存检查点并维护清单（Python 3.11+ 可读旧 v3 外置清单），综合交付报告写入 `.lxl-skills/deliveries/<taskId>.md`；L2-high 另需独立审查和独立验收。实质变化按[中途重新授权](references/edge-cases.md#中途重新授权)处理。详见[检查点](references/templates.md)及[验收输入](references/test-report.md)。
+指定模式优先，省略时先只读调查。提问、确认和分流按唯一规则[提问卡](references/questions.md)执行；L1/L2 的流程细节见 [L1](workflows/l1-lite.md) 与 [L2](workflows/l2-full.md)。完整方案确认后再实施。L1 默认免检查点，会话记录基线、验收与交付证据。L2-normal 与 L2-high 在 `.lxl-skills/state/<taskId>.md` 保存检查点并维护内联清单，综合交付报告写入 `.lxl-skills/deliveries/<taskId>.md`；L2-high 另需独立审查和独立验收。实质变化按[中途重新授权](references/edge-cases.md#中途重新授权)处理。详见[检查点](references/templates.md)及[验收输入](references/test-report.md)。
 
 ## 建表与加字段
 
@@ -88,7 +88,7 @@ python <skill>/scripts/service_verify.py check-ports --ports 8080,8081
 python <skill>/scripts/http_suite.py --root <项目绝对路径> --input - [--diagnostics]
 ```
 
-默认使用 curl。明确允许使用内置传输时，设置 `suite.transport="auto"`，仅简单、独立、无自定义请求头和请求体的 `http://127.0.0.1` 或 `http://[::1]` 只读 GET 可走快速路径。提取、清理、依赖、写入和指定 curl 退出码等场景仍使用 curl。报告标明实际传输，示例命令供复现。要求全部使用 curl 时保持默认。L1 与 L2 服务验收统一使用 `expected.*` 断言，拒绝旧式 `expect_status` 与 `assert_*` 字段；历史清理核销和中断恢复见[清理记录](references/test-report.md#清理记录)。
+统一使用 `curl` 执行 HTTP 批测，报告标明实际传输与脱敏示例命令供复现。L1 与 L2 服务验收统一使用 `expected.*` 断言，拒绝旧式 `expect_status` 与 `assert_*` 字段；历史清理核销和中断恢复见[清理记录](references/test-report.md#清理记录)。
 
 每个用例显式填写 `mode`、`expected.status` 和业务断言；`config_source` 支持常见配置文件（如 `<HostDir>/appsettings*.json`、`application*.yml/yaml/properties`、`config*.json/yaml/toml`、`.env*`、`settings.py`、`pyproject.toml`、`package.json`）。对 `127.0.0.1` / `localhost` / `::1` 默认启用 `--noproxy *`（显式传 `noproxy: false` 可关闭）。支持 `extract` 提取响应变量并在后续用例用 `{{caseId.varName}}` 引用（敏感变量自动脱敏），支持顶层 `cleanup` 阶段按 `run_if_passed` 或 `run_if_extracted` 独立收尾（兼容 URL 路径与 POST JSON Body 删除/回查）；无 HTTP 物理删除接口时，在 `service_verify.py` 外层配置 `cleanup_cmd`（末行输出 `{"remaining":0}`）即可托管嵌套 `http_suite` 写用例清理。可用 `--base-suite .lxl-skills/suites/<模块>.json` 合并历史回归套件，全部通过时可用 `--export-suite` 导出脱敏套件。`--diagnostics` 只读返回准备、校验、用例执行、报告生成、报告写入、响应组装与套件导出的耗时，不改变断言或清理判定；`service_verify.py run --diagnostics` 会同时透传到嵌入的 `http_suite`。完整字段、依赖调度与增量重验（合并保留历次清理记录）见[接口验收](references/test-report.md#http-验收)。
 
@@ -133,6 +133,6 @@ Git Bash 不传目录时由 PowerShell 自动识别已有的 Antigravity 技能�
 
 L1 按影响选择验收项，中途升级时交接已改文件及前后摘要。新 L2 任务声明验收目标、复核和构建结果，业务验收按必验编号提供实测证据。写入须清理并核零。成功交付保留所有 Markdown 报告。取消后用 `status` 核对清理状态，完成后用 `settle-cancel` 登记。详见[检查点协议](references/templates.md)及[任务控制](references/task-control.md)。
 
-服务业务用例必填状态码及断言；旧画像首次复用前核对配置，确认后重存摘要。正式验收范围、历史核销、异常恢复见[验收规则](references/test-report.md#2616-验收规则)。诊断字段 transport 和 curl_reasons 可统计实际执行器及回退原因。业务写入、带认证请求和 POST 保留 curl；不根据方法名猜测读写安全性。
+服务业务用例必填状态码及断言；旧画像首次复用前核对配置，确认后重存摘要。正式验收范围、历史核销、异常恢复见[清理记录](references/test-report.md#清理记录)。诊断字段 `transport` 统计实际执行器；不根据方法名猜测读写安全性。
 
 `python -B scripts/benchmark.py --gate` 在临时项目和回环服务执行 20 次采样，返回中位数、P95、完整正文末项断言的 Python 内存峰值。4 个空闲端口 P95 应低于 20ms，2,000 条直接变量依赖校验 P95 应低于 100ms；门槛用于同机回归，不代表模型、构建或业务服务端到端提速。
