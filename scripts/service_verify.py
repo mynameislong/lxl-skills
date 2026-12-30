@@ -75,11 +75,23 @@ def op_parse_config(args):
     except (OSError, UnicodeError) as exc:
         bad("CONFIG_READ_FAILED", str(exc))
     masked = mask_value(data)
-    if args.key:
-        found, val = dot_lookup(masked, args.key)
+    keys = [k for k in (args.key or []) if k]
+    if len(keys) == 1:
+        found, val = dot_lookup(masked, keys[0])
         if not found:
-            bad("KEY_NOT_FOUND", f"未找到配置键：{args.key}")
-        return {"file": str(path), "key": args.key, "value": val}
+            bad("KEY_NOT_FOUND", f"未找到配置键：{keys[0]}")
+        return {"file": str(path), "key": keys[0], "value": val}
+    if len(keys) > 1:
+        values = {}
+        missing = []
+        for k in keys:
+            found, val = dot_lookup(masked, k)
+            if found:
+                values[k] = val
+            else:
+                values[k] = None
+                missing.append(k)
+        return {"file": str(path), "values": values, "missing": missing}
     return {"file": str(path), "config": masked}
 
 
@@ -638,7 +650,7 @@ def _run_recorded(args, spec, suite, task, project, bound):
             raw_cwd = spec.get("cwd") if name == "cmd" else spec.get(name.replace("_cmd", "_cwd"))
             directory = project / raw_cwd if raw_cwd else project
             for part in _split_cmd(spec.get(name)):
-                if Path(part).suffix.lower() in (".py", ".ps1", ".sh", ".js", ".dll", ".csproj"):
+                if Path(part).suffix.lower() in (".py", ".ps1", ".sh", ".js", ".mjs", ".cjs", ".ts", ".dll", ".csproj"):
                     files.append(directory / part)
         for path in files:
             try:
@@ -732,7 +744,7 @@ def _run_spec(args, spec, profile_applied=None):
     if writes and not has_cleanup_cmd:
         bad("CLEANUP_REQUIRED", "业务写入须配置 cleanup_cmd 并返回实际残留数量（末行 JSON {\"remaining\":0}）")
     if any(r["status"] != "verified_zero" for r in spec["_cleanup_scope"]) and not has_cleanup_cmd:
-        bad("CLEANUP_REQUIRED", "存在未回查的清理范围，须配置 cleanup_cmd 逐项核实")
+        bad("CLEANUP_REQUIRED", "存在未回查的清理范围，须配置 cleanup_cmd 逐项核实（仅校验残留归零，勿将业务断言失败混入退出码）")
     http_headers = ready.get("http_headers") or {}
     http_body = ready.get("http_body")
     http_expect = ready.get("http_expect_status", [200])
@@ -1490,7 +1502,7 @@ def main():
 
     p_cfg = sub.add_parser("parse-config", help="脱敏解析含注释/BOM 的 JSONC 配置文件")
     p_cfg.add_argument("--file", required=True)
-    p_cfg.add_argument("--key", help="点分路径提取局部字段，如 pgsqlConns.0.schemas")
+    p_cfg.add_argument("--key", action="append", help="点分路径提取局部字段，可重复传多个 --key（如 --key Urls --key Kestrel）")
 
     p_ports = sub.add_parser("check-ports", help="检查本机 TCP 端口占用与释放状态")
     p_ports.add_argument("port_args", nargs="*", help="端口列表，支持空格或逗号分隔，如 15019 17019 或 15019,17019")

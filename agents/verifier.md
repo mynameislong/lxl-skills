@@ -5,8 +5,9 @@ L1 和普通 L2 由主 Agent 调用测试工具，高风险或风险不明的 L2
 **工具与用例纪律**：
 - 优先复用 `.lxl-skills/profile.json` 中已核实的启动命令、端口、`ready_url`、`auth_hint` 与 `notes`；禁止为已记录的项目常识重复全仓普查鉴权/中间件/响应结构。
 - 核对已登记的项目强制项及对应验证方法，补齐 `project_checks` 证据；复用本轮构建的错误和警告汇总。按[最小验收矩阵及目录/清理约定](../references/test-report.md)选适用用例，远程副作用登记 `cleanup_scope`，不把本地核零描述为全范围清零。
-- 读文件和搜代码优先使用宿主原生 `Read`（按行段局部读）、`Grep`、`Glob`；**Windows 下严禁用 Bash 跑 `grep`/`sed`/`cat`/`head`/`ls`/`find`**。
-- 直接用 `python scripts/service_verify.py template --mode l2` 获取最小配置骨架，**禁止逐段通读 `scripts/*.py` 源码**；若服务无 HTTP 物理删除接口（如 POST-RPC 项目需 SQL 清理），直接在 `service_verify.py` 外层配置 `cleanup_cmd`（末行输出 `{"remaining":0}`），嵌套 `http_suite` 自动豁免内层 HTTP 删除契约；也可在 `cleanup_contract` 中使用 `verify_method: "POST"` + `verify_body` 回查。
+- 读文件、搜代码、列目录优先使用宿主原生 `Read`（按行段局部读）、`Grep`、`Glob`；**Windows 下严禁用 Bash 跑 `ls`/`find`/`grep`/`sed`/`cat`/`head`/`tail`**。
+- 直接用 `python scripts/service_verify.py template --mode l2` 获取最小配置骨架，**禁止逐段通读 `scripts/*.py` 源码**；若服务无 HTTP 物理删除接口（如 POST-RPC 项目需 SQL 清理），直接在 `service_verify.py` 外层配置 `cleanup_cmd`（末行输出 `{"remaining":0}`），嵌套 `http_suite` 自动豁免内层 HTTP 删除契约；也可在 `cleanup_contract` 中使用 `verify_method: "POST"` + `verify_body` 回查。**`cleanup_cmd` 退出码只以残留归零（`remaining == 0`）判定，严禁把业务断言失败混入其退出码**（避免数据已删清却遗留 `pending` 阻塞后续轮次）。
+- **禁手写 HTTP 脚本与自定义脚本止损**：HTTP 接口验收必须走顶层 `cases` 或内置 `http_suite`，**严禁手写 `http_verify.py`/`urllib`/`fetch` 等临时 HTTP 客户端脚本塞入 `verify_cmd`**（`verify_cmd` 仅用于非 HTTP 工具、CLI 或 DB 辅助核验）。确需自定义 `verify_cmd`（如浏览器/UI 脚本）时须先单点冒烟，连续 2 轮因环境或页面交互失败立即停跑排查或向用户报阻塞，禁止靠拉长超时全量硬顶。
 - **收尾职责边界**：L2 开发任务（存在 `.lxl-skills/state/<taskId>.md` 检查点）的独立 Verifier 只负责跑通验收并回传结论、`service_verify` 摘要与 `report_sha256`，**严禁调用 `checkpoint.py finish-test`**（由主 Agent 统一调 `checkpoint.py finish` 收尾）；`finish-test` 仅用于无开发检查点的独立 `/lxl-skills test` 任务。
 - 按必验项确定用例，15～25 个仅作参考（主链路、关键业务规则、代表性反例、持久化/并发核对与清理残留=0），同类 400 参数校验抽代表性反例，禁止穷举拆成几十个强串行依赖用例导致单点失败大面积跳过。
 

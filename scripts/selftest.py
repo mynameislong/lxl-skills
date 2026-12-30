@@ -1837,6 +1837,13 @@ def test_service_verify_parse_config():
         assert res["pgsqlConns"][0]["schemas"] == ["esmart_mold_manage", "esmart_netmsv_material"]
         key_res = service_verify(["parse-config", "--file", str(cfg), "--key", "pgsqlConns.0.schemas"])["result"]
         assert key_res["value"] == ["esmart_mold_manage", "esmart_netmsv_material"]
+        multi_res = service_verify(
+            ["parse-config", "--file", str(cfg), "--key", "Urls", "--key", "ApiSecret", "--key", "NotExist"]
+        )["result"]
+        assert multi_res["values"]["Urls"] == "http://127.0.0.1:15019"
+        assert multi_res["values"]["ApiSecret"] == "***"
+        assert multi_res["values"]["NotExist"] is None
+        assert multi_res["missing"] == ["NotExist"]
 
 
 def test_request_deadline_and_chain():
@@ -4211,6 +4218,26 @@ def test_profile_retry_tracks_startup_files():
                     raise AssertionError("fixture failure was not recorded")
         history = evidence.load_service(root, "profile-retry")["history"]
         assert len(history) == 4 and history[0]["execution"]["input_digest"] != history[-1]["execution"]["input_digest"]
+        # 修改 .mjs/.cjs/.ts 辅助验证脚本也应计入 input_digest，避免误报 NO_PROGRESS
+        mjs = root / "verify_ui.mjs"
+        write(mjs, "console.log('v1');")
+        init_task(root, "mjs-retry", ["verify_ui.mjs"])
+        mjs_args = Namespace(input="-", profile=False, diagnostics=False)
+        for index, expected in enumerate(("FIXTURE_REACHED", "FIXTURE_REACHED", "NO_PROGRESS", "FIXTURE_REACHED")):
+            if index == 3:
+                write(mjs, "console.log('v2 with updated logic');")
+            spec = dict(root=str(root), task_id="mjs-retry", cmd=[sys.executable, "-c", "pass"],
+                        ports=[12345], data_writes=False, verify_cmd=["node", "verify_ui.mjs"])
+            with patch.object(sv, "load_json_input", return_value=spec), patch.object(sv, "_run_spec",
+                    side_effect=sv.VerifyError("FIXTURE_REACHED", "simulated mjs failure")):
+                try:
+                    sv.op_run(mjs_args)
+                except sv.VerifyError as exc:
+                    assert exc.code == expected, exc
+                else:
+                    raise AssertionError("mjs fixture failure was not recorded")
+        mjs_history = evidence.load_service(root, "mjs-retry")["history"]
+        assert len(mjs_history) == 4 and mjs_history[0]["execution"]["input_digest"] != mjs_history[-1]["execution"]["input_digest"]
         explicit = dict(root=str(root), cwd="Host")
         sv._apply_profile_defaults(explicit)
         assert Path(explicit["cwd"]) == root / "Host" and Path(explicit["cmd"][1]) == dll
