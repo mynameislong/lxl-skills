@@ -4,11 +4,12 @@
 
 ## HTTP 验收
 
-- **优先入口**：需启停服务并生成 L2 交付报告时，在 `scripts/service_verify.py run --input -` 中配置 `http_suite` 一站式闭环（`service_verify.py template --mode l2` 或 `--scenario write-read` 取模板，**禁止通读 `scripts/*.py` 源码猜字段**）；服务已在运行时直接调 `python scripts/http_suite.py --root <项目> --input -` 传 `{"suite":{...}}`。至少 3 个用例优先批跑，1～2 个独立请求可直接用已授权 curl。
-- **核心字段**：`task_id`、`requirement_revision`、`base_url`、`config_source`（支持 `appsettings*.json`、`application*.yml/yaml/properties`、`config*.json/yaml/toml`、`.env*`、`settings.py`、`pyproject.toml`、`package.json`）、`report`、`cases`、`redact`、`delivery`（可选）。单用例必填唯一 `id`、`acceptance_id`、`name`、`mode`（`read_only`/`write_isolated`/`shared_fixture`/`dependent`）、`method`、`path`、`expected`；有依赖填 `depends_on`。超过 8192 字符响应展示节选，断言用完整正文。本机回环默认启用 `--noproxy *`（`noproxy: false` 可关）。
-- **用例规模与预检**：按必验项设计（15～25 个仅供参考，默认上限 30，超限需 `--base-suite` 或 `allow_large_suite: true`）。批跑前预检一个代表性请求（写接口须含 JSON 写预检）；JSON `body` 须显式设置 `Content-Type`。预检失败先修输入，写请求可能已生效时先查实际状态。
-- **预算与并发**：`suite.batch_timeout_seconds` 默认 300 秒；嵌套 `http_suite.timeout` 至少为 `batch_timeout_seconds + min(30, batch_timeout_seconds) + 15`（默认 345）。独立只读用例并发，写入/共享夹具/依赖用例串行；连续 3 次连接/解析失败（curl 6/7）停止派发；前置失败或跳过时逐层跳过依赖项。
-- **嵌套与重验规则**：嵌套执行中报告暂存于 `.lxl-skills/evidence/`，待外层清理与端口释放确认后一次性渲染最终报告；同版本已用嵌套批测的后续须用 `service_verify` 完整重验，传给 `finish` 的 `service_verify` 须为执行器原始 `result`。服务内置用例须声明状态码与断言，查询 POST 标 `mode=read_only`，使用 `setup_cmd`/`verify_cmd` 须声明布尔 `data_writes`，有写入必须配 `cleanup_cmd`（末行输出实测 JSON `{"remaining":0}`）。
+- **优先入口**：启停服务验收统一用 `scripts/service_verify.py run --input -`（加 `--profile` 复用未过期画像；`template --mode l1|l2` 取骨架，**禁止通读 `scripts/*.py` 源码**）：
+  - **轻路径（`L2-normal` ≤5 个独立用例，不含 `depends_on`/`extract`）**：传顶层 `root`、`task_id`、`cases`（带 `acceptance_id` + `expected`）和外层 `cleanup_cmd`，无需嵌套 `http_suite`；`checkpoint.py finish` 自动衔接缓存并渲染 `## 测试结果`。
+  - **重路径（需跨用例 `extract`/`{{case.id}}` 或大批量报告）**：在 `service_verify.py run` 内配置 `http_suite`；服务已在运行时直接调 `python scripts/http_suite.py --root <项目> --input -`。
+- **核心字段**：`http_suite` 传 `task_id`、`requirement_revision`、`base_url`、`config_source`（支持 `appsettings*.json`/`application*.yml`等常见配置）、`report`、`cases`、`redact`。单用例必填 `id`、`acceptance_id`、`name`、`mode`（`read_only`/`write_isolated`/`shared_fixture`/`dependent`）、`method`、`path`、`expected`；有依赖填 `depends_on`。回环默认 `--noproxy *`（`noproxy: false` 可关）。
+- **用例规模与预检**：默认上限 30（超限需 `--base-suite` 或 `allow_large_suite: true`）。批跑前预检代表性请求；只读预检回看响应配顶层 `cases` 的 `"include_body": true`，勿用正式 `task_id` 走 `http_suite` 探测；JSON `body` 须显式 `Content-Type`。
+- **预算与嵌套规则**：`suite.batch_timeout_seconds` 默认 300s，嵌套 `http_suite.timeout` 至少 `batch_timeout_seconds + min(30, batch_timeout_seconds) + 15`。只读并发、写入/依赖串行，连续 3 次 curl 6/7 停发。嵌套报告外层清理后单向渲染；服务内置查询 POST 标 `mode=read_only`，用 `setup_cmd`/`verify_cmd` 声明 `data_writes`，有写必配 `cleanup_cmd`（末行输出 `{"remaining":0}`）。
 
 ```markdown
 ---
@@ -30,11 +31,26 @@ skipped: <数量>
 
 ## 业务断言与增量重验
 
+- **按变更选最小矩阵**：新增/编辑字段核实写后查询回显、未传字段、显式空值、已确认长度边界和旧能力；筛选变更核实命中、子串（仅需求要求时）、不命中及原有分页排序。按适用项合并用例，不固定凑数量；不得为满足测试擅自改变空值、长度或匹配语义。`template --mode l2 --scenario write-read` 附矩阵说明。
+- **项目必验项**：逐项完成 `state.project_requirements`，证据随 `finish.project_checks` 提交，格式见[检查点协议](templates.md)。Swagger、LSP 等指定方法缺失时标未验证并报告阻塞；只构建成功不能替代。
+
 - **统一 `expected` 契约**：`expected.status` 必填（100～599 整数或非空列表）；除 `{"status":204,"empty_body":true}` 外，须至少一项非空业务断言：`json_equals`、`text_contains`、`text_not_contains`、`lists`（如 `{"data.items":{"count":2,"all":{"status":"approved"},"unique":"id"}}`，空列表写 `count:0`）、`lengths`、`order`、`not_null`。
 - **增量与跨版本重验**：增量重验设 `suite.incremental=true` 与上轮 `suite.report_sha256`，提交受影响用例及 `depends_on` 上下游，合并已有清理与不可删除残留记录；默认仅列失败/跳过项，`--details` 列全量摘要。变更标准或新需求版本须用新版本号 + 上轮摘要全量重验（保留 `<taskId>.r<旧版本>.md`），不可复用旧版通过结论。
 - **套件沉淀**：`--export-suite .lxl-skills/suites/<模块>.json` 在全量通过后原子导出脱敏用例；`--base-suite` 合并历史回归套件。
 
 ## 清理记录
+
+- **目录与预检**：`run.root` 固定项目根；`cwd` 是服务工作目录。相对目录以 root 解析；显式 `cwd` 优先，未指定时 .NET DLL 采用 DLL 目录。`setup_cwd`/`verify_cwd`/`cleanup_cwd` 缺省用 root。启服前只静态检查目录、常见入口和辅助脚本，不运行清理命令试探路径；复合 shell 命令只检查明确目录，优先数组命令。
+- **敏感配置**：查看用 `parse-config`；临时 Python 验证脚本复用 `lxl_checkpoint.configuration.read_jsonc(path)`，仅在进程内使用原值。通过 `run.secret_config_files` 登记实际需要的 JSONC 配置相对路径，使无标签回显也能脱敏；不扫描其他配置。原始凭据禁止写入 JSON 参数、脚本、日志或报告。断言使用原值，仅展示脱敏。
+- **服务轮次**：关联开发检查点或批测任务的每次 `run` 记录独立编号、输入摘要、目录、失败及清理结果，预检失败也留痕；补救填写 `retry_note`。执行结果绑定启动前的检查点，期间发生变化则须重验。`finish`/`finish-test` 将摘要并入最终 Markdown 后，按锁内服务缓存的登记清单清理临时证据，画像、经验及 deliveries 下报告保留。无检查点且无批测的 L1 保持免状态，轮次信息随会话输出留存。
+- **外部副作用范围**：调用会写其他服务、消息或远程库时，顶层 `cleanup_scope` 按 `id`/`target` 登记实际目标。`cleanup_cmd` 末行的 `scopes` 数组逐项回传同一 `id`/`target`、整数 `remaining:0` 和实际回查结果出处 `source`。内部以 `target_sha256` 核对归属，展示与缓存中的 `target` 脱敏，不用脱敏文本替代原目标。每轮重新核实，历史目标省略后仍待核实；本地 remaining=0 不能替代外部回查。目标归属不明或无清理权限时保留阻塞，不能自动扩大删除范围。工具只能核对显式登记的范围及命令回传，未声明外部副作用应注明未验证。
+
+```json
+// run 顶层声明
+{"cleanup_scope":[{"id":"remote-check","target":"远程点检/本任务唯一前缀"}]}
+// cleanup_cmd 末行输出（remaining 仅代表命令回查范围）
+{"remaining":0,"scopes":[{"id":"remote-check","target":"远程点检/本任务唯一前缀","remaining":0,"source":"实际回查结果出处"}]}
+```
 
 - **写用例与清理绑定**：写用例须 `extract` 本次记录 ID，在顶层 `cleanup` 中用 `run_if_extracted` 或 `run_if_passed` 关联（`{{caseId.varName}}`，命中 `extract_secret`/敏感名/认证头自动脱敏），即使中间断言失败仍按序执行清理；并绑定 `cleanup_contract`（默认 GET `{"verify_path":"/items?name={id}","count_path":"remaining"}`，列表用 `list_path`；POST-RPC 追加 `"verify_method":"POST","verify_body":{...}`）。无 HTTP 物理删除接口时，外层 `service_verify.py` 配 `cleanup_cmd`（末行输出 `{"remaining":0}`）即可托管嵌套写用例清理。
 - **互斥与中断现场**：同任务批测/交付互斥；发现 `.lxl-skills/deliveries/.suite-*.running` 时先核实执行器已退出、核对目标与残留，经授权清理并归档标记后再全量验收，禁止移动活动锁或直接签发旧报告。

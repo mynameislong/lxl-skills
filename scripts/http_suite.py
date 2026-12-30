@@ -130,7 +130,7 @@ def project_path(root, value, field, allow_missing=False):
 
 
 def redact(text, secrets):
-    return common.redact_secrets(text, secrets)
+    return common.redact_text(common.redact_secrets(text, secrets))
 
 
 def template_refs(value):
@@ -1168,7 +1168,8 @@ def markdown_report(suite, results, cleanup_results=None):
         totals["cleanup_pending"] = sorted(pending)
     if cleanup_results:
         totals["cleanup"] = {"passed": c_passed, "failed": c_failed, "skipped": c_skipped}
-    return redact("\n".join(lines).rstrip() + "\n", all_secrets), totals
+    header, sep, body = ("\n".join(lines).rstrip() + "\n").partition("\n---\n")
+    return header + sep + redact(body, all_secrets), totals
 
 
 def preserve_previous_revision(path, suite, *, dry_run=False):
@@ -1362,6 +1363,8 @@ def prepare_run(root, suite, path, *, dry_run=False):
     prior = evidence.load(root, task)
     suite["_deletions"] = dict((prior or {}).get("deletions", {}))
     binding = evidence.binding(root, task)
+    if binding and suite["report"] != f".lxl-skills/deliveries/{task}.md":
+        bad("INVALID_REPORT", f"活跃开发任务 report 须为 .lxl-skills/deliveries/{task}.md；只读探测请用 service_verify 顶层 cases 配 include_body=true")
     target = evidence.digest([suite["config_source"], suite["base_url"]])
     config_sha = evidence.config_digest(root, suite["config_source"])
     environment = evidence.digest([suite.get("environment_id"), suite.get("_service_context"), suite.get("noproxy")])
@@ -1616,14 +1619,12 @@ if __name__ == "__main__":
         print(json.dumps({"ok": True, "result": main()}, ensure_ascii=True,
                          separators=(",", ":")))
     except SuiteError as exc:
-        error = {"code": exc.code, "message": str(exc)}
+        error = {"code": exc.code, "message": common.redact_text(str(exc))}
         if getattr(exc, "recovery", None):
-            error["recovery"] = exc.recovery
+            error["recovery"] = common.safe_value(exc.recovery, protocol=True)
         print(json.dumps({"ok": False, "error": error}, ensure_ascii=True, separators=(",", ":")))
         raise SystemExit(2)
     except Exception:
-        if os.environ.get("LXL_DEBUG") == "1":
-            raise
         print(json.dumps({"ok": False, "error": {
             "code": "INTERNAL_ERROR",
             "message": "Unexpected failure; no successful result is reported."}},

@@ -14,9 +14,9 @@ import uuid
 from pathlib import Path
 
 if __package__:
-    from .lxl_checkpoint import common, delivery, evolve, flow, manifest, profile, evidence as audit
+    from .lxl_checkpoint import common, delivery, evolve, flow, manifest, profile, verification, evidence as audit
 else:
-    from lxl_checkpoint import common, delivery, evolve, flow, manifest, profile, evidence as audit
+    from lxl_checkpoint import common, delivery, evolve, flow, manifest, profile, verification, evidence as audit
 
 # 保留宿主与自测使用的公共入口。
 StateError = common.StateError
@@ -109,6 +109,7 @@ def validate(data, project, folder, verify_sidecars=True):
         bad("INVALID_STATE", "验收目标仅支持 business、probe、artifact")
     if data.get("evidence_version"):
         flow.validate_goal(data)
+    verification.validate_requirements(data.get("project_requirements", []))
     if "cancel_cleanup" in data:
         cleanup = data["cancel_cleanup"]
         if (data["status"] != "cancelled" or not isinstance(cleanup, dict)
@@ -245,7 +246,7 @@ def summary(data, digest):
     manifests = data["manifest_meta"]
     return {
         "kind": "v3",
-        **{k: data[k] for k in ("verification_goal", "acceptance_ids", "cancel_cleanup", "l1_files") if k in data},
+        **{k: data[k] for k in ("verification_goal", "acceptance_ids", "project_requirements", "cancel_cleanup", "l1_files") if k in data},
         "task_id": data["task_id"],
         "state_version": V,
         "generation": data["generation"],
@@ -452,6 +453,8 @@ def op_init(args):
     }
     if "verification_goal" in data:
         generated["verification_goal"] = data["verification_goal"]
+    if "project_requirements" in data:
+        generated["project_requirements"] = verification.validate_requirements(data["project_requirements"])
     if generated["route"] == "L2":
         flow.validate_goal(data)
         flow.validate_authorization_scope(generated["authorization_scope"])
@@ -637,6 +640,8 @@ def op_transition(args):
             if data.get("compact") and request.get("next_status", flow.next_action(data)) == "completed":
                 bad("INVALID_TRANSITION", "精简任务使用 finish 核对交付")
             rules = flow.advance(args, data, request, scan)
+            if data["status"] == "completed":
+                verification.check_requirements(data.get("project_requirements", []), request.get("project_checks", []))
             if data["status"] == "cancelled":
                 data["cancel_cleanup"] = {"status": "pending"}
         else:
@@ -671,6 +676,8 @@ def finish_test(args):
         check_cleanup(request)
         data = {"task_id": args.task_id, "requirement_revision": revision, "delivery_id": digest,
                 "generation": 0, "manifest_meta": {"current": {"sha256": digest}}, "stage_evidence": []}
+        if "project_requirements" in request:
+            data["project_requirements"] = request["project_requirements"]
         report = delivery.deliver(project, data, request)
         out = {"task_id": args.task_id, "status": "completed", "report": report}
         pending = evolve.pending_summary(project)
@@ -710,6 +717,8 @@ def compact_step(args, request, data, scan, path, project, body):
         if saved_sv and saved_sv.get("binding") == audit.binding(project, args.task_id):
             request = dict(request, service_verify=saved_sv["result"])
     request = delivery.reconcile(request, data.get("verification_goal"), data["authorization_scope"])
+    if data["route"] == "L1":
+        verification.check_requirements(data.get("project_requirements", []), request.get("project_checks", []))
     check_cleanup(request)
     validate(data, project, path.parent)
     if "delivery_id" not in data:

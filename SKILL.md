@@ -58,8 +58,8 @@ metadata:
 
 1. **原生只读工具优先**：读文件和搜代码优先用宿主原生 `Read`、`Grep`、`Glob`，缺少时用 `rg` 或平台等价只读工具，**严禁用 Bash 跑 `grep`/`ls`/`cat`/`head`**（Windows 子进程启动开销大）。无依赖的只读检查优先批量提交并跨阶段复用已核实路径与结论。
 2. **复用内置脚手架，禁手写大脚本**：
-   - 解析含 BOM/行尾 `//` 注释的配置文件（如 `appsettings.json`）：统一用 `python scripts/service_verify.py parse-config --file <路径>`（或原生 `Read` 局部看；Windows 无 `python` 3.11+ 时用 `py -3.11`），勿手写 `re.sub` 正则。
+   - 解析含 BOM/行尾 `//` 注释的配置文件（如 `appsettings.json`）：统一用 `python scripts/service_verify.py parse-config --file <路径> [--key <字段>]`（Windows 无 `python` 3.11+ 时用 `py -3.11`），勿手写 `re.sub` 正则。含连接串、令牌或密钥的配置禁止直接 `Read`/`Grep` 输出；局部看只用于已确认不含凭据的内容。脚手架不能拦截宿主直接读取，执行者必须遵守此边界。
    - 一键启服验收与端口释放：优先用 `python scripts/service_verify.py run --input -`（支持 `--profile` 从未过期的 `.lxl-skills/profile.json` 自动注入启服与配置参数；可加 `--strict-exit`；`template --mode l1|l2` 取模板，写后查询用 `--mode l2 --scenario write-read`；L1/L2 统一使用 `expected.*` 断言；结果自动落盘供 `checkpoint.py finish` 免手抄衔接），不要拆成多轮独立启停或手写大段启停脚本。
    - 探测项目画像草案：`python scripts/service_verify.py init-profile --root <项目>`（只读）。
-3. **单次完整构建**：禁止用 `| tail -N` 截断构建错误/汇总导致重复构建（如 `.NET` 用 `dotnet build <目标> --nologo -v q -clp:Summary;ErrorsOnly`）。
-4. **零无效重试**：工具失败先查根因，连续两轮无新依据即汇总缺口；严禁 `sleep` 轮询或空转等待。
+3. **单次完整构建**：禁止用 `| tail -N` 截断构建错误/汇总导致重复构建（如 `.NET` 用 `dotnet build <目标> --nologo -v q "-clp:Summary;ErrorsOnly"`）。
+4. **零无效重试**：工具失败先查根因，有输入变化或新证据再重试；相同输入连续失败两轮后停止空跑（服务工具返回 `NO_PROGRESS`，新依据记 `retry_note`）。仅修正路径、命令或清理脚本时保留需求版本；需求、授权或验收标准变化才重新确认。严禁 `sleep` 轮询或空转等待。调查结束、实施完成、验收/补救阶段各给一句进展。

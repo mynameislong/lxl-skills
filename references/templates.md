@@ -10,11 +10,11 @@
 
 在技能目录执行 `python scripts/checkpoint.py <操作> --root <项目绝对路径>`（**禁止**用 `python -c "import lxl_checkpoint"` 直接导入内部模块），除 `start`/`init`/`status`/`profile` 外加 `--task-id <ID>`；除 `status` 外经 stdin 传单个 JSON 对象（推荐 UTF-8）。仅退出码 0 且 `ok=true` 才继续；失败保留现场不猜成功。
 
-- 临时验收脚本放在 `.lxl-skills/evidence/<task_id>/`，在 `service_verify.py run` 顶层传 `"temporary_files":["verify.py"]`。运行前记录文件摘要，交付时透传完整 service_verify 结果。只清理登记且未变化的文件和空目录。
+- 临时验收脚本放在 `.lxl-skills/evidence/<task_id>/`，在 `service_verify.py run` 顶层传 `"temporary_files":["verify.py"]`。运行前记录文件摘要，交付时由 `finish` 自动衔接（或透传 `service_verify` 结果），只清理登记且未变化的文件和空目录。
 - `start` 传 `state` 的任务 ID、路线、授权文件及授权摘要，另传 `evidence.requirement_reviewing` 实际复核结论。`authorization_scope.side_effects` 可选声明允许的副作用枚举（`build`、`service_start`、`db_write`、`ddl`、`readonly_only`，缺省沿用默认授权；`readonly_only` 与启服/写库/DDL 互斥，执行器与 `finish` 前置拦截越权副作用）。默认需求版本 1，风险 high，自动采集基线和具体计划路径。后续用返回的 `generation`，`--full-rules` 可取规则全文。
 - 新 L2（含 `init`）须在 `state.verification_goal` 选 `business`（另填非空唯一 `acceptance_ids`）、`probe`（仅启服）或 `artifact`（仅文件）。更改目标或编号须随重新授权递增版本。已有检查点沿用原流程。
 - `review` 同批传测试变更布尔值、实现和审查。`implementing.build` 复用原命令、退出码和错误数，确实无需构建时填 `{"not_applicable":"原因"}`。审查须 `quality=passed` 且 `basis` 覆盖全部变更，改测试时附 `test_preparation` 和 `test_reviewing`。普通任务自审和自动验收，高风险用 `independent` 并分别填不同的 `executor` 和 `source`（执行者与结果出处）。
-- `finish` 传验收结论、清理、进程（未启动填 `none`）、端口和报告正文。禁止提前手写同名报告。HTTP 批测后改传 `report_sha256`。直接传 `service_verify` 的 `result` 可带入资源清理与嵌套报告摘要。成功后清理本任务状态和临时证据，保留全部 Markdown 报告。
+- `finish` 传验收结论、报告正文，禁止提前手写同名报告。已跑 `service_verify.py run` 的任务直接省略 `service_verify`/`cleanup`/`processes`/`ports`/`report_sha256`（工具自动衔接缓存）；无服务任务手填 `cleanup`/`processes`/`ports`。同时存在 `http_suite` 报告与 `report` 时会自动合并到 `# 综合交付报告` 与 `## 测试结果` 之间；仅用 `service_verify` 顶层 `cases` 时自动生成 `## 测试结果`。成功后清状态和临时证据，保留全部报告。
 - 业务逐项覆盖必验编号，用 HTTP 或内置用例的 `acceptance_id`（内置默认用例 ID），项目测试、验证命令等按下例交 `business_checks`。纯启服交服务结果，文件交付核对实际变更。命令与证据均须脱敏。
 - `status` / `check`：`status` 省略 `--task-id` 返回多任务与锁总览；`check` 只读重算变更并校验授权范围（`--diagnostics` 附耗时与边界提示）。
 - `init` / `transition`：兼容旧任务单步推进；修复退回用 `result=repair_required` 并提供稳定 `cause`（同根因最多 3 次）。
@@ -26,10 +26,23 @@
 {"state":{"task_id":"demo-20261217","route":"L2","verification_goal":"business","acceptance_ids":["AC1"],"review_risk":"normal","authorization_scope":{"files":["src/a.cs"]},"authorization_text":"授权修复分页"},"evidence":{"requirement_reviewing":"核对分页口径和测试范围"}}
 // review（--task-id demo-20261217）
 {"expected_generation":2,"test_code_changed":false,"evidence":{"implementing":{"result":"passed","summary":"修复计数","build":{"command":"dotnet build","exit_code":0,"errors":0}},"reviewing":{"result":"passed","quality":"passed","review_mode":"self","basis":["src/a.cs"],"summary":"自检通过"}}}
-// finish（--task-id demo-20261217；无 service_verify 时手动填 cleanup/processes/ports）
-{"expected_generation":4,"evidence":{"verifying":{"result":"passed","review_mode":"automated","summary":"验收通过"}},"business_checks":[{"acceptance_id":"AC1","passed":true,"expected":"3","actual":"总数 3","source":"分页集成测试输出"}],"cleanup":"passed","processes":"exited","ports":[8080],"report":"# 综合报告\n..."}
-// finish 透传 service_verify（直接传 service_verify.py run 输出的 result 对象，自动带入清理/进程/端口与嵌套 report_sha256，无需翻查脚本源码）
-{"expected_generation":4,"evidence":{"verifying":{"result":"passed","review_mode":"automated","summary":"验收通过"}},"service_verify":{"...":"service_verify.py run 输出中的 result 字段原文"},"report":"# 综合报告\n..."}
+// finish（--task-id demo-20261217；已跑 service_verify.py run 时免手抄，自动衔接缓存结果与清理/端口/摘要）
+{"expected_generation":4,"evidence":{"verifying":{"result":"passed","review_mode":"automated","summary":"验收通过"}},"report":"# 综合报告\n..."}
+// finish 无服务任务（手动填 business_checks 与 cleanup/processes/ports）
+{"expected_generation":4,"evidence":{"verifying":{"result":"passed","review_mode":"automated","summary":"验收通过"}},"business_checks":[{"acceptance_id":"AC1","passed":true,"expected":"3","actual":"总数 3","source":"单测输出"}],"cleanup":"passed","processes":"none","ports":[],"report":"# 综合报告\n..."}
+```
+
+## 项目强制验收要求
+
+读取项目约定时，将适用的强制验收要求登记进 `state.project_requirements`，每项填写唯一 `id`、规则位置 `source`、验证方法 `method` 和精确预期 `expected`。`finish.project_checks` 用同一 `id`/`method` 提交 `actual`、证据出处 `source`、`passed:true`；缺证据、方法不符或实测不等于预期均拒绝签发。
+
+规则要求 Swagger 页面操作就填 `method:swagger-ui`，curl 不能替代；零警告填 `expected:0`，历史警告不能默认豁免。工具不自动解释任意项目 Markdown，登记完整性由执行者核对。旧任务未登记时兼容原流程；修改登记要求须重新授权并递增需求版本。复用本轮构建汇总，不为补证据重复构建。
+
+```json
+// start.state
+{"project_requirements":[{"id":"warnings","source":"AGENTS.md:42","method":"build-warnings","expected":0}]}
+// finish 顶层
+{"project_checks":[{"id":"warnings","method":"build-warnings","actual":0,"source":"本轮构建完整汇总","passed":true}]}
 ```
 
 ## L1 升级交接

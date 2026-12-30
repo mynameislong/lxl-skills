@@ -229,3 +229,41 @@ def pending_cleanup(report):
     history = body.partition("\n## 清理结果\n")[2]
     rows = re.findall(r"^<details><summary>(\S+) .* · (failed|skipped)</summary>", history, re.M)
     return [f"legacy-{i}:{key}" for i, (key, _) in enumerate(rows, 1)]
+
+
+def validate_requirements(rows):
+    """显式登记项目必验要求；只核对证据，不猜测或改写项目规则。"""
+    from .common import bad
+    if not isinstance(rows, list):
+        bad("INVALID_REQUIREMENTS", "project_requirements 必须是数组")
+    ids = set()
+    for row in rows:
+        if (not isinstance(row, dict) or any(not isinstance(row.get(k), str) or not row[k].strip()
+                for k in ("id", "source", "method")) or "expected" not in row
+                or row["id"] in ids):
+            bad("INVALID_REQUIREMENTS", "项目要求须有唯一 id、规则 source、method 和 expected")
+        ids.add(row["id"])
+    return rows
+
+
+def check_requirements(required, checks):
+    from .common import bad
+    validate_requirements(required)
+    if not isinstance(checks, list) or any(not isinstance(r, dict) for r in checks):
+        bad("PROJECT_REQUIREMENT_MISSING", "project_checks 必须是证据数组")
+    by_id = {}
+    for row in checks:
+        key = row.get("id")
+        if not isinstance(key, str) or key in by_id:
+            bad("INVALID_REQUIREMENTS", "项目必验项证据编号缺失或重复")
+        by_id[key] = row
+    rendered = []
+    for rule in required:
+        row = by_id.get(rule["id"], {})
+        if (row.get("passed") is not True or row.get("method") != rule["method"]
+                or not isinstance(row.get("source"), str) or not row["source"].strip()
+                or "actual" not in row or not json_equal(row["actual"], rule["expected"])):
+            bad("PROJECT_REQUIREMENT_MISSING", f"项目必验项 {rule['id']} 缺证据、方法不符或实测未达标")
+        rendered.append(f"- {rule['id']} · 规则 {rule['source']} · {rule['method']} · "
+                        f"预期 {rule['expected']} · 实测 {row['actual']} · 证据 {row['source']}")
+    return rendered

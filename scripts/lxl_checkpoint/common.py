@@ -6,6 +6,7 @@ import re
 import stat
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 
 TASK = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
@@ -18,42 +19,93 @@ SENSITIVE_KEY_HINTS = (
     "jwtkey", "signingkey", "certpass", "encryptkey", "refreshtoken",
     "refresh_token",
 )
+CONNECTION_KEY_HINTS = SENSITIVE_KEY_HINTS + ("requirepass", "accountkey")
 CONN_SECRET_RE = re.compile(
-    r"(?i)(\b(?:password|pwd|secret|token|apikey|api_key|requirepass|accountkey|accesskey)\s*=\s*)([^;,\s\"']+)"
+    r"(?ai)(\b(?:password|pwd|secret|token|apikey|api_key|requirepass|accountkey|accesskey)\s*=\s*)"
+    r'''(?:"(?:""|[^"\r\n])*"|'(?:''|[^'\r\n])*'|[^;,\r\n]+)'''
 )
 URI_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)")
-AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{6,})")
+AUTH_SCHEME_RE = re.compile(r"(?ai)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{6,})")
 JSON_SECRET_RE = re.compile(
-    r'(?i)("([^"]*(?:password|passwd|pwd|secret|token|apikey|api_key|authorization|cookie|accesskey|privatekey|clientsecret|jwtkey|signingkey|certpass|encryptkey|refreshtoken|refresh_token)[^"]*)"\s*:\s*")((?:\\.|[^"\\])*)(")'
+    r'(?ai)("([^"]*(?:password|passwd|pwd|secret|token|apikey|api_key|authorization|cookie|accesskey|privatekey|clientsecret|jwtkey|signingkey|certpass|encryptkey|refreshtoken|refresh_token)[^"]*)"\s*:\s*")((?:\\.|[^"\\])*)(")'
 )
+RUNTIME_SECRETS = set()
+# 工具协议字段参与后续匹配；展示脱敏不能改变编号、摘要、状态或清理归属。
+PROTOCOL_FIELDS = frozenset((
+    "id", "acceptance_id", "task", "task_id", "input_digest", "report_sha256",
+    "report", "result", "final_result", "data_cleanup", "stop_method", "status", "method", "target_sha256",
+))
+
+
+def register_secrets(value, key=""):
+    """仅登记当前进程已读取的凭据，供无标签异常和回显脱敏。"""
+    if any(hint in key.lower() for hint in SENSITIVE_KEY_HINTS) and type(value) in (str, int, float):
+        if str(value):
+            RUNTIME_SECRETS.add(str(value))
+    if isinstance(value, dict):
+        for name, item in value.items():
+            register_secrets(item, str(name))
+    elif isinstance(value, list):
+        for item in value:
+            register_secrets(item, key)
+    elif isinstance(value, str):
+        for match in CONN_SECRET_RE.finditer(value):
+            secret = match[0][len(match[1]):].strip()
+            if len(secret) >= 2 and secret[0] == secret[-1] and secret[0] in "\"'":
+                quote = secret[0]
+                secret = secret[1:-1].replace(quote * 2, quote)
+            if secret:
+                RUNTIME_SECRETS.add(secret)
+        for match in URI_CRED_RE.finditer(value):
+            RUNTIME_SECRETS.add(match[2])
+
+
+def safe_value(value, *, protocol=False):
+    """脱敏展示内容；受控工具结果可保留协议字段，业务 selected 内容仍完整脱敏。"""
+    if isinstance(value, dict):
+        return {k: v if protocol and (k == "temporary_evidence" or (k in PROTOCOL_FIELDS and isinstance(v, str)))
+                else safe_value(v, protocol=protocol and k != "selected") for k, v in value.items()}
+    if isinstance(value, list):
+        return [safe_value(v, protocol=protocol) for v in value]
+    return redact_text(value) if isinstance(value, str) else value
 
 
 def mask_string(value: str, key: str = "") -> str:
     low = key.lower()
     if any(hint in low for hint in SENSITIVE_KEY_HINTS):
         return "***"
-    masked = CONN_SECRET_RE.sub(r"\1***", value)
-    masked = URI_CRED_RE.sub(r"\1***\3", masked)
-    masked = AUTH_SCHEME_RE.sub(r"\1 ***", masked)
+    masked = value
+    text_lower = value.lower()
+    if "=" in value and any(hint in text_lower for hint in CONNECTION_KEY_HINTS):
+        masked = CONN_SECRET_RE.sub(r"\1***", masked)
+    if "://" in value and "@" in value:
+        masked = URI_CRED_RE.sub(r"\1***\3", masked)
+    if "bearer" in text_lower or "basic" in text_lower:
+        masked = AUTH_SCHEME_RE.sub(r"\1 ***", masked)
     return masked
+
+
+@lru_cache(maxsize=16)
+def _secret_pattern(secrets):
+    # 长值优先且单次替换，避免短值先遮掉长值前缀而泄漏尾部；同一组凭据复用编译结果。
+    return re.compile("|".join(re.escape(s) for s in sorted(secrets, key=lambda s: (-len(s), s)))) if secrets else None
 
 
 def redact_secrets(text: str, secrets, replacement: str = "[REDACTED]", min_len: int = 1) -> str:
     if not text:
         return text
-    result = text
-    for secret in secrets or ():
-        if secret and len(secret) >= min_len:
-            result = result.replace(secret, replacement)
-    return result
+    pattern = _secret_pattern(frozenset(s for s in secrets or () if s and len(s) >= min_len))
+    return pattern.sub(lambda _: replacement, text) if pattern else text
 
 
 def redact_text(text: str, extra_secrets=None) -> str:
     """对命令输出、日志尾部与响应预览做统一脱敏（仅用于展示，不改变断言原文）。"""
     if not text:
         return text
-    masked = redact_secrets(text, extra_secrets, replacement="***", min_len=2)
-    masked = JSON_SECRET_RE.sub(r"\1***\4", masked)
+    secrets = RUNTIME_SECRETS.union(s for s in extra_secrets or () if s and len(s) >= 2)
+    masked = redact_secrets(text, secrets, replacement="***")
+    if '"' in masked and any(hint in masked.lower() for hint in SENSITIVE_KEY_HINTS):
+        masked = JSON_SECRET_RE.sub(r"\1***\4", masked)
     return mask_string(masked)
 class StateError(Exception):
     def __init__(self, code, message):

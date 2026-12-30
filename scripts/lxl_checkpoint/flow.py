@@ -338,7 +338,7 @@ def advance(args, data, request, scan, *, risk_escalation=False, reuse_changes=F
             bad("RETRY_LIMIT", "同一根因已修复三次，请暂停并报告")
         data["retry_counts"][cause] = count + 1
     allowed = {"test_code_changed", "planned_files", "next_action",
-               "requirement_revision", "authorization_text", "authorization_scope"}
+               "requirement_revision", "authorization_text", "authorization_scope", "project_requirements"}
     if data.get("evidence_version"):
         allowed.update(("acceptance_ids", "verification_goal"))
     if changes.keys() - allowed:
@@ -380,10 +380,14 @@ def advance(args, data, request, scan, *, risk_escalation=False, reuse_changes=F
             renewed and revision == data["requirement_revision"] + 1
             and auth.issubset(changes)):
         bad("IMMUTABLE_REVISION", "Requirement revision requires renewed authorization")
-    if changes.keys() & {"verification_goal", "acceptance_ids"}:
-        if not renewed or not auth.issubset(changes):
+    if changes.keys() & {"verification_goal", "acceptance_ids", "project_requirements"}:
+        if not renewed or not auth.issubset(changes) or revision != data["requirement_revision"] + 1:
             bad("AUTHORIZATION_IMMUTABLE", "变更验收范围须随需求版本重新授权")
-        validate_goal({**data, **changes})
+        if data.get("evidence_version"):
+            validate_goal({**data, **changes})
+        if "project_requirements" in changes:
+            from .verification import validate_requirements
+            validate_requirements(changes["project_requirements"])
     old = data["status"]
     prior = None
     if old in RECONFIRM_STAGES and target == "awaiting_confirmation":
@@ -398,6 +402,8 @@ def advance(args, data, request, scan, *, risk_escalation=False, reuse_changes=F
         if authorization_violations(new_changed, scope):
             bad("AUTHORIZATION_SCOPE_VIOLATION", "新范围须覆盖已完成的实际变更")
         prior = {key: data[key] for key in ("authorization_scope", "authorization_text", "authorization_time")}
+        if "project_requirements" in data:
+            prior["project_requirements"] = data["project_requirements"]
         if data.get("evidence_version"):
             prior.update(verification_goal=data["verification_goal"], acceptance_ids=data["acceptance_ids"])
         data["authorization_time"] = timestamp()

@@ -26,6 +26,21 @@ def sample(n, operation):
     return dict(median_ms=round(statistics.median(values), 3), p95_ms=round(values[math.ceil(n*.95)-1], 3))
 
 
+def regressions(current, baseline, path=""):
+    """显著退化报警线：中位数增 25%、p95 增 50%、Python 峰值增 10%；通过不代表零开销。"""
+    failures = []
+    for key, prior in baseline.items():
+        name = f"{path}.{key}" if path else key
+        actual = current.get(key)
+        if isinstance(prior, dict):
+            failures.extend(regressions(actual if isinstance(actual, dict) else {}, prior, name))
+        elif key in ("median_ms", "p95_ms", "python_peak_bytes"):
+            limit = prior * {"median_ms": 1.25, "p95_ms": 1.5, "python_peak_bytes": 1.1}[key]
+            if type(actual) not in (int, float) or not math.isfinite(actual) or actual > limit:
+                failures.append(f"{name}: {actual}，对照上限 {limit:.3f}")
+    return failures
+
+
 def workflow_sample(root, port, case, samples):
     """仅开发时使用。覆盖预检、真实启停、嵌套请求、签发与错误恢复。"""
     (root / "items.json").write_text('{"items":[{"orderNo":"SO-0142"}]}', encoding="utf8")
@@ -45,6 +60,10 @@ def workflow_sample(root, port, case, samples):
     suite["incremental"] = True  # 故意缺少上一轮摘要
     path.write_text(json.dumps(spec), encoding="utf8")
     def reject():
+        # 各样本是独立的无效计划，避免重复失败保护改变被测路径。
+        suite["task_id"] = "invalid-" + str(time.perf_counter_ns())
+        suite["report"] = ".lxl-skills/deliveries/" + suite["task_id"] + ".md"
+        path.write_text(json.dumps(spec), encoding="utf8")
         try:
             service.op_run(args)
         except service.VerifyError as exc:
@@ -59,10 +78,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--samples", type=int, default=20)
     parser.add_argument("--gate", action="store_true")
+    parser.add_argument("--baseline", help="同环境基准 JSON；逐项比较耗时与 Python 峰值，退化超限时失败")
     parser.add_argument("--workflow", action="store_true", help="另测完整服务验收与错误计划拦截")
     n = (args := parser.parse_args()).samples
-    if n < 1 or (args.gate and n < 20):
+    if n < 1 or ((args.gate or args.baseline) and n < 20):
         parser.error("门槛模式至少采样 20 次")
+    baseline = json.loads(Path(args.baseline).read_text(encoding="utf8")) if args.baseline else None
+    if args.baseline and (not isinstance(baseline, dict)
+            or not {"chain", "ports", "curl", "python_peak_bytes"}.issubset(baseline)
+            or baseline.get("samples", 0) < 20 or baseline.get("python") != sys.version.split()[0]
+            or baseline.get("python_executable") != sys.executable or args.workflow != ("workflow" in baseline)):
+        parser.error("对照须为同一 Python、相同 workflow 模式及至少 20 次采样的完整基准")
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp).resolve()
         (root / "appsettings.json").write_text("{}")
@@ -73,7 +99,8 @@ def main():
                       depends_on=[f"c{i-1}"] if i else []) for i in range(2000)]
         suite = dict(task_id="orders", requirement_revision=1, base_url="http://127.0.0.1:8080",
                      report=".lxl-skills/deliveries/orders.md", config_source="appsettings.json", cases=chain, allow_large_suite=True)
-        result = dict(samples=n, chain=sample(n, lambda: http.validate_suite(root, {"suite": suite})))
+        result = dict(samples=n, python=sys.version.split()[0], python_executable=sys.executable,
+                      chain=sample(n, lambda: http.validate_suite(root, {"suite": suite})))
         sockets = [socket.socket() for _ in range(4)]
         try:
             for sock in sockets:
@@ -129,7 +156,11 @@ def main():
             raise RuntimeError("回环服务未完整回收")
         if args.workflow:
             result["workflow"] = workflow_sample(root, ports[0], case, n)
+        failures = regressions(result, baseline) if baseline is not None else []
+        result["regressions"] = failures
         print(json.dumps(result))
+        if failures:
+            raise SystemExit(1)
         if args.gate and (result["chain"]["p95_ms"] >= 100 or result["ports"]["p95_ms"] >= 20):
             raise SystemExit(1)
 

@@ -2361,6 +2361,25 @@ def test_service_verify_assertions_template_and_bridge():
             },
         })["result"]
 
+        # 1b) template 暴露 include_body，活跃开发任务禁止用正式 task_id 跑非同名 -probe.md 探测报告
+        assert service_verify(["template", "--mode", "l1"])["result"]["template"]["cases"][0].get("include_body") is True
+        assert any("include_body=true" in n for n in service_verify(["template", "--mode", "l2"])["result"]["notes"])
+        bad_tf = service_verify(["run", "--input", "-"], payload={
+            "temporary_files": "", "cmd": [sys.executable, "-V"], "cwd": str(project), "ports": [port],
+        }, expect_ok=False)
+        assert bad_tf["error"]["code"] == "INVALID_INPUT", bad_tf
+        bad_probe = service_verify(["run", "--input", "-"], payload={
+            "root": str(project), "task_id": "bridge-l2",
+            "cmd": [sys.executable, "-B", str(srv), str(port)], "cwd": str(project), "ports": [port],
+            "http_suite": {"root": str(project), "payload": {"suite": {
+                "task_id": "bridge-l2", "requirement_revision": 1, "base_url": f"http://127.0.0.1:{port}",
+                "config_source": "appsettings.json", "report": ".lxl-skills/deliveries/bridge-l2-probe.md",
+                "cases": [{"id": "p1", "acceptance_id": "AC-01", "name": "探测", "mode": "read_only",
+                           "method": "GET", "path": "/api/list", "expected": {"status": 200, "text_contains": ["ok"]}}],
+            }}},
+        }, expect_ok=False)
+        assert bad_probe["error"]["code"] == "INVALID_REPORT" and "include_body" in bad_probe["error"]["message"], bad_probe
+
         # 2) 用 service_verify.py run 同时测高频断言 + http_suite 桥接
         evidence_file = project / ".lxl-skills/evidence/bridge-l2/check.py"
         write(evidence_file, "temporary")
@@ -2417,19 +2436,26 @@ def test_service_verify_assertions_template_and_bridge():
         assert conflict["error"]["code"] == "VERIFICATION_FAILED"
         assert (project / ".lxl-skills/state/bridge-l2.md").exists()
         assert evidence_file.exists() and run_res["temporary_evidence"]["task"] == "bridge-l2"
-        # 3) finish 直接透传 service_verify（免手抄 cleanup/processes/ports/report_sha256）
+        # 3) finish 直接透传 service_verify（免手抄 cleanup/processes/ports/report_sha256）并合并综合报告正文
         fin_res = checkpoint(project, "finish", "bridge-l2", payload={
             "expected_generation": rev_res["generation"],
             "evidence": {"verifying": {"result": "passed", "review_mode": "automated", "summary": "桥接验收通过"}},
             "service_verify": run_res,
+            "report": "# 综合报告（验证）\n\n## 风险与限制\n需先执行 SQL；Password=secret_999",
         })["result"]
         assert fin_res["status"] == "completed"
         assert not (project / ".lxl-skills/evidence").exists()
         assert not (project / ".lxl-skills/state").exists()
-        assert Path(fin_res["report"]).resolve() == (project / ".lxl-skills/deliveries/bridge-l2.md").resolve()
+        report_path = Path(fin_res["report"]).resolve()
+        assert report_path == (project / ".lxl-skills/deliveries/bridge-l2.md").resolve()
+        report_text = report_path.read_text(encoding="utf-8")
+        assert "## 风险与限制\n需先执行 SQL；Password=***" in report_text and "secret_999" not in report_text
+        assert report_text.count("# 综合交付报告") == 1 and "# 综合报告" not in report_text
+        assert report_text.index("## 风险与限制") < report_text.index("## 测试结果") < report_text.index("## 交付记录")
 
-        # 4) 验证 expected.order 失败分支被准确捕获
+        # 4) 验证 expected.order 失败分支被准确捕获，且空 temporary_files=[] 不误报缺 root/task_id
         bad_run = service_verify(["run", "--input", "-"], payload={
+            "temporary_files": [],
             "cmd": [sys.executable, "-B", str(srv), str(port)],
             "cwd": str(project),
             "ports": [port],
@@ -2460,7 +2486,7 @@ def test_service_verify_init_profile():
         init_res = service_verify(["init-profile", "--root", str(project)])["result"]
         prof = init_res["profile"]
         assert prof["stack"] == "dotnet"
-        assert "dotnet build Demo.sln" in prof["commands"]["build"]
+        assert 'dotnet build Demo.sln --nologo -v q "-clp:Summary;ErrorsOnly"' == prof["commands"]["build"]
         assert prof["commands"]["start"] == "dotnet Demo.Host/bin/Debug/net8.0/Demo.Host.dll"
         assert prof["ports"] == [15019, 17019]
         assert prof["config_sources"] == ["Demo.Host/appsettings.json"]
@@ -2468,6 +2494,14 @@ def test_service_verify_init_profile():
         # 生成的草案可直接被 checkpoint.py profile --write 校验并落盘
         saved = checkpoint(project, "profile", payload={"user_confirmed": True, "profile": prof}, extra=["--write"])["result"]
         assert saved["present"] is True and saved["stale"] is False
+        # 多项目 .NET dll 存在输出目录时，--profile 自动将 cwd 收敛至 dll 目录，同时辅助/清理命令保持项目根
+        import service_verify as sv_mod
+        dll_dir = project / "Demo.Host/bin/Debug/net8.0"
+        dll_dir.mkdir(parents=True)
+        spec_auto = {"root": str(project)}
+        sv_mod._apply_profile_defaults(spec_auto)
+        assert Path(spec_auto["cwd"]).resolve() == dll_dir.resolve() and spec_auto["cmd"] == ["dotnet", "Demo.Host.dll"]
+        assert all(Path(spec_auto[k]).resolve() == project.resolve() for k in ("setup_cwd", "verify_cwd", "cleanup_cwd"))
 
 
 def test_profile_multiple_hosts():
@@ -3102,6 +3136,28 @@ def test_service_evidence_coverage():
     totals["passed"] = 0
     reject(suite, "VERIFICATION_FAILED")
     reject(dict(service, cases=[dict(passed=False)]), "VERIFICATION_FAILED")
+    # 未走 http_suite 时，顶层 cases 渲染进 ## 测试结果且 url/preview/report 均脱敏、非串 preview 不报错
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        (root / ".lxl-skills").mkdir()
+        case1 = dict(id="c1", acceptance_id="AC1", method="POST",
+                     url="http://u:urlpwd@127.0.0.1:8080/api/list?token=tk999",
+                     status=200, elapsed_ms=12.5, passed=True, errors=[], body_preview='{"ok":true,"k":"`v`"}')
+        case2 = dict(id="c2", acceptance_id="AC1", method="GET", url="http://127.0.0.1:8080/h",
+                     status=200, passed=True, errors=[], body_preview=12345)
+        req = dict(processes="exited", ports=[8080], report="# 综合报告\nPassword=topsecret_1",
+                   service_verify=dict(service, cases=[case1, case2], data_cleanup="verified_zero"))
+        data = dict(task_id="lite-sv", requirement_revision=1, generation=4, delivery_id="d1",
+                    evidence_version=1, verification_goal="business", acceptance_ids=["AC1"],
+                    authorization_scope=dict(files=["a.cs"]), stage_evidence=[],
+                    manifest_meta=dict(current=dict(sha256="b" * 64, entries={})))
+        out = Path(delivery.deliver(root, data, req)).read_text(encoding="utf8")
+        assert "## 测试结果" in out and "`AC1`" in out and "HTTP `200`" in out, out
+        assert all(s not in out for s in ("topsecret_1", "urlpwd", "tk999")) and "'v'" in out, out
+        # 正文已含 ## 测试结果时不重复追加
+        req2 = dict(req, report="# 综合报告\n\n## 测试结果\n已有自述")
+        out2 = Path(delivery.deliver(root, dict(data, task_id="lite-sv2"), req2)).read_text(encoding="utf8")
+        assert out2.count("## 测试结果") == 1, out2
 
 
 def test_business_finish_requires_results():
@@ -3323,7 +3379,7 @@ def test_install_antigravity_sync_and_doctor():
         doc = subprocess.run(base + ["-Doctor"], capture_output=True, text=True, encoding="utf-8", errors="replace")
         assert doc.returncode == 0 and "antigravity | 副本校验通过" in doc.stdout, doc.stdout + doc.stderr
         # 修改反重力副本中任意包内文件后，Doctor 应识别为待同步，-Sync 应恢复并备份。
-        write(agy / "lxl-skills" / "USAGE.md", "drifted")
+        write(agy / "lxl-skills" / "references/intake.md", "drifted")
         stale = subprocess.run(base + ["-Doctor"], capture_output=True, text=True, encoding="utf-8", errors="replace")
         assert stale.returncode != 0 and "antigravity | 副本待同步或有本地改动" in stale.stdout, stale.stdout
         synced = subprocess.run(base + ["-Sync"], capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -3772,6 +3828,38 @@ def test_profile_auto_inject_and_auto_finish():
         })["result"]
         assert fin["status"] == "completed" and fin["report"].endswith("auto-fin-1.md"), fin
         assert not evidence.service_location(project, "auto-fin-1").exists()
+        # 5b) L2-normal 轻路径端到端：仅顶层 cases（免 http_suite）+ root/task_id 自动缓存 → finish 免手抄生成 ## 测试结果
+        start2 = checkpoint(project, "start", payload={
+            "state": {
+                "task_id": "auto-fin-lite", "route": "L2", "review_risk": "normal",
+                "verification_goal": "business", "acceptance_ids": ["AC-LITE"],
+                "authorization_scope": {"files": ["app.py"]},
+                "authorization_text": "轻路径验证",
+            },
+            "evidence": {"requirement_reviewing": "复核通过"},
+        })["result"]
+        write(project / "app.py", "print('v3')\n")
+        rev2 = checkpoint(project, "review", "auto-fin-lite", payload={
+            "expected_generation": start2["generation"], "test_code_changed": False,
+            "evidence": {
+                "implementing": {"result": "passed", "summary": "修改", "build": {"not_applicable": "脚本"}},
+                "reviewing": {"result": "passed", "review_mode": "self", "quality": "passed",
+                              "summary": "自检", "basis": ["app.py"]},
+            },
+        })["result"]
+        lite_sv = service_verify(["run", "--profile", "--input", "-"], payload={
+            "root": str(project), "task_id": "auto-fin-lite",
+            "cases": [{"id": "c_lite", "acceptance_id": "AC-LITE", "method": "GET", "path": "/items",
+                       "include_body": True, "expected": {"status": 200, "json_equals": {"ok": True}}}],
+        })["result"]
+        assert lite_sv["passed"] is True and evidence.service_location(project, "auto-fin-lite").is_file()
+        fin2 = checkpoint(project, "finish", "auto-fin-lite", payload={
+            "expected_generation": rev2["generation"],
+            "evidence": {"verifying": {"result": "passed", "review_mode": "automated", "summary": "轻路径通过"}},
+            "report": "# 综合报告\n\n## 改动说明\n轻路径验收完成",
+        })["result"]
+        lite_md = Path(fin2["report"]).read_text(encoding="utf-8")
+        assert "## 测试结果" in lite_md and "`AC-LITE`" in lite_md and "HTTP `200`" in lite_md and "items" in lite_md, lite_md
         # 6) 无 L2 检查点的 L1 运行即使传 task_id 也不应残留 .service.json
         l1_res = service_verify(["run", "--profile", "--input", "-"], payload={
             "root": str(project), "task_id": "l1-no-state",
@@ -4008,12 +4096,309 @@ def test_stdin_windows_encoding_and_check_ports_formats():
     assert err["error"]["code"] == "INVALID_PORTS", err
 
 
+def test_preflight_paths_and_secret_exits():
+    import service_verify as sv
+    from lxl_checkpoint import configuration, common, evidence
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        write(root / "Host/bin/demo.dll", "fixture")
+        write(root / "verify.py", "print('ok')")
+        init_task(root, "preflight", ["verify.py"])
+        for options in ({}, {"cwd": "Host"}, {"cwd": str(root / "Host")}):
+            command = "bin/demo.dll" if options else "Host/bin/demo.dll"
+            spec = dict(root=str(root), cmd=["dotnet", command], **options)
+            sv._normalize_paths(spec)
+            expected = root / ("Host" if options else "Host/bin")
+            assert Path(spec["cwd"]) == expected
+            assert all(Path(spec[k]) == root for k in ("setup_cwd", "verify_cwd", "cleanup_cwd"))
+            with patch.object(sv.shutil, "which", return_value="dotnet"):
+                sv._preflight_command(spec["cmd"], spec["cwd"], "cmd")
+        missing = dict(root=str(root), task_id="preflight", cmd=[sys.executable, "missing.py"], ports=[12345])
+        error = service_verify(["run", "--input", "-"], missing, False)["error"]
+        assert error["code"] == "ENTRY_NOT_FOUND", error
+        record = evidence.load_service(root, "preflight")
+        assert len(record["history"]) == 1 and not record["history"][0]["passed"]
+        for _ in range(2):
+            error = service_verify(["run", "--input", "-"], missing, False)["error"]
+        assert error["code"] == "NO_PROGRESS", error
+        assert len(evidence.load_service(root, "preflight")["history"]) == 3
+        from argparse import Namespace
+        write(root / "missing.py", "print('fixed entry')")
+        with patch.object(sv, "load_json_input", return_value=dict(missing)), patch.object(
+                sv, "_run_spec", side_effect=sv.VerifyError("FIXTURE_REACHED", "fixed input accepted")):
+            try:
+                sv.op_run(Namespace(input="-", profile=False, diagnostics=False))
+            except sv.VerifyError as exc:
+                assert exc.code == "FIXTURE_REACHED", exc
+        with evidence.service_guard(root, "PREFLIGHT"), patch.object(sv, "load_json_input", return_value=dict(missing)):
+            try:
+                sv.op_run(Namespace(input="-", profile=False, diagnostics=False))
+            except common.StateError as exc:
+                assert exc.code == "LOCK_EXISTS"
+            else:
+                raise AssertionError("concurrent service accepted")
+        # 缺失辅助脚本在 start_service 前拒绝，不能启服或执行清理探测。
+        from argparse import Namespace
+        payload = dict(root=str(root), cmd=[sys.executable, "-c", "pass"], ports=[12345],
+                       data_writes=False, cleanup_cmd=[sys.executable, "missing_aux.py"])
+        with patch.object(sv, "load_json_input", return_value=payload), patch.object(sv, "start_service") as start:
+            try:
+                sv.op_run(Namespace(input="-", profile=False, diagnostics=False))
+            except sv.VerifyError as exc:
+                assert exc.code == "ENTRY_NOT_FOUND"
+            else:
+                raise AssertionError("missing auxiliary script accepted")
+            start.assert_not_called()
+        secret = "fake-config-value-983"
+        config = root / "config.json"
+        write(config, json.dumps({"Password": secret, "Connection": "Host=local;Password='with space';",
+                                  "Token": 12345}))
+        value = configuration.read_jsonc(config)
+        try:
+            assert value["Password"] == secret
+            masked = configuration.mask_value(value)
+            assert masked["Token"] == "***" and secret not in json.dumps(masked)
+            assert "with space" not in common.redact_text("Password='with space';")
+            assert secret not in common.redact_text("unexpected: " + secret)
+        finally:
+            common.RUNTIME_SECRETS.clear()
+        # 后续带引号字段不能被并入密码；双引号/单引号的重复转义须还原。
+        for connection, secret in (
+            ('Password="fixture secret";User ID="fixture-user";', "fixture secret"),
+            ("Password='fixture secret';User ID='fixture-user';", "fixture secret"),
+            ('Password="fixture""secret";User ID="fixture-user";', 'fixture"secret'),
+            ("Password='fixture''secret';User ID='fixture-user';", "fixture'secret"),
+        ):
+            common.register_secrets({"ConnectionString": connection})
+            try:
+                assert secret not in common.redact_text("unlabelled echo: " + secret)
+                assert "fixture-user" in common.mask_string(connection)
+            finally:
+                common.RUNTIME_SECRETS.clear()
+        malformed = dict(root=str(root), cmd=[sys.executable, "-c", "pass"], ports=[12345],
+                         ready={"tcp_timeout": "Password=error-secret"})
+        error = service_verify(["run", "--input", "-"], malformed, False)["error"]
+        assert error["code"] == "INTERNAL_ERROR" and "error-secret" not in json.dumps(error), error
+
+
+def test_profile_retry_tracks_startup_files():
+    from argparse import Namespace
+    from unittest.mock import patch
+    import service_verify as sv
+    from lxl_checkpoint import evidence, profile
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        write(root / "appsettings.json", "{}")
+        dll = root / "Host/bin/demo.dll"
+        write(dll, "before")
+        init_task(root, "profile-retry", ["appsettings.json"])
+        profile.write_profile(root, dict(user_confirmed=True, profile=dict(schema_version=1,
+            stack="dotnet", commands=dict(start="dotnet Host/bin/demo.dll"),
+            config_sources=["appsettings.json"], ports=[12345])))
+        args = Namespace(input="-", profile=True, diagnostics=False)
+        for index, expected in enumerate(("FIXTURE_REACHED", "FIXTURE_REACHED", "NO_PROGRESS", "FIXTURE_REACHED")):
+            if index == 3:
+                write(dll, "fixed binary with changed size")
+            spec = dict(root=str(root), task_id="profile-retry")
+            with patch.object(sv, "load_json_input", return_value=spec), patch.object(sv, "_run_spec",
+                    side_effect=sv.VerifyError("FIXTURE_REACHED", "simulated verification failure")):
+                try:
+                    sv.op_run(args)
+                except sv.VerifyError as exc:
+                    assert exc.code == expected, exc
+                else:
+                    raise AssertionError("fixture failure was not recorded")
+        history = evidence.load_service(root, "profile-retry")["history"]
+        assert len(history) == 4 and history[0]["execution"]["input_digest"] != history[-1]["execution"]["input_digest"]
+        explicit = dict(root=str(root), cwd="Host")
+        sv._apply_profile_defaults(explicit)
+        assert Path(explicit["cwd"]) == root / "Host" and Path(explicit["cmd"][1]) == dll
+
+
+def test_project_requirement_checkpoint_gate():
+    from lxl_checkpoint import evidence
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        write(root / "a.txt", "before")
+        rules = [dict(id="warnings", source="AGENTS.md:10", method="build-warnings", expected=0),
+                 dict(id="swagger", source="AGENTS.md:11", method="swagger-ui", expected=True)]
+        start = checkpoint(root, "start", payload={"state": dict(task_id="required", route="L2",
+            verification_goal="artifact", review_risk="normal", project_requirements=rules,
+            authorization_scope=dict(files=["a.txt"]), authorization_text="approved"),
+            "evidence": dict(requirement_reviewing="checked")})["result"]
+        write(root / "a.txt", "after")
+        review = checkpoint(root, "review", "required", dict(expected_generation=start["generation"],
+            test_code_changed=False, evidence=dict(implementing=file_implementation("done"),
+            reviewing=dict(result="passed", quality="passed", summary="reviewed", review_mode="self", basis=["a.txt"]))))["result"]
+        finish = dict(expected_generation=review["generation"], cleanup="passed", processes="none", ports=[],
+            report="checked", evidence=dict(verifying=dict(result="passed", review_mode="automated", summary="verified")))
+        for checks in ([], [dict(id="warnings", method="build-warnings", source="build.log", actual=1465, passed=True)],
+                       [dict(id="warnings", method="build-warnings", source="build.log", actual=0, passed=True),
+                        dict(id="swagger", method="curl", source="http.log", actual=True, passed=True)]):
+            denied = checkpoint(root, "finish", "required", dict(finish, project_checks=checks), False)
+            assert denied["error"]["code"] == "PROJECT_REQUIREMENT_MISSING", denied
+            assert checkpoint(root, "status", "required")["result"]["generation"] == review["generation"]
+        checks = [dict(id=r["id"], method=r["method"], actual=r["expected"], source="captured evidence", passed=True) for r in rules]
+        temporary = root / ".lxl-skills/evidence/required/verify.py"
+        write(temporary, "original")
+        evidence.save_service(root, "required", dict(passed=True, failures=[], execution=dict(id="fixture"),
+            temporary_evidence=dict(task="required", files=evidence.temporary_files(root, "required", ["verify.py"]))),
+            expected_binding=evidence.binding(root, "required"))
+        write(temporary, "changed")
+        denied = checkpoint(root, "finish", "required", dict(finish, project_checks=checks), False)
+        assert denied["error"]["code"] == "CLEANUP_PENDING" and temporary.read_text() == "changed", denied
+        assert evidence.load_service(root, "required") and (root / ".lxl-skills/state/required.md").exists()
+        write(temporary, "original")
+        done = checkpoint(root, "finish", "required", dict(finish, project_checks=checks))["result"]
+        assert done["status"] == "completed" and not (root / ".lxl-skills/state").exists()
+        assert not temporary.exists() and evidence.load_service(root, "required") is None
+        assert "AGENTS.md:10" in Path(done["report"]).read_text(encoding="utf8")
+
+
+def test_service_round_history_and_cleanup_scope():
+    import socket
+    from lxl_checkpoint import common, evidence
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        secret = "round-runtime-secret-83761"
+        write(root / "appsettings.json", json.dumps(dict(password=secret, Token=1)))
+        write(root / ".lxl-skills/profile.json", "keep profile")
+        write(root / ".lxl-skills/knowledge.md", "keep knowledge")
+        write(root / ".lxl-skills/improvements/note.md", "keep experience")
+        write(root / ".lxl-skills/evidence/rounds/verify.py",
+              "from lxl_checkpoint.configuration import read_jsonc\nprint(read_jsonc('appsettings.json')['password'])\n")
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        spec = dict(root=str(root), task_id="rounds", cmd=[sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"],
+            ports=[port], data_writes=True, temporary_files=["verify.py"],
+            secret_config_files=["appsettings.json"],
+            verify_cmd=[sys.executable, ".lxl-skills/evidence/rounds/verify.py"],
+            cleanup_scope=[dict(id="remote", target="remote-check-record/" + secret)],
+            cleanup_cmd=[sys.executable, "-c", "print('{\"remaining\":0}')"],
+            http_suite=dict(payload=dict(suite=dict(task_id="rounds", requirement_revision=1,
+                config_source="appsettings.json", base_url=f"http://127.0.0.1:{port}",
+                report=".lxl-skills/deliveries/rounds.md", cases=[dict(id="ping", name="ping",
+                    acceptance_id="AC1", mode="read_only", method="GET", path="/appsettings.json",
+                    expected=dict(status=200, json_equals=dict(password=secret)))]))))
+        first = service_verify(["run", "--input", "-"], spec)["result"]
+        assert not first["passed"] and first["data_cleanup"] == "verified_zero" and first["ports_released"]
+        assert first["cleanup_scope"][0]["status"] == "pending"
+        del spec["cleanup_scope"]
+        del spec["temporary_files"]
+        second = service_verify(["run", "--input", "-"], spec)["result"]
+        assert not second["passed"] and second["cleanup_scope"][0]["status"] == "pending"
+        counts = dict(remaining=0, scopes=[dict(id="remote", target="remote-check-record/" + secret, remaining=0, source="remote readback")])
+        spec["cleanup_cmd"] = [sys.executable, "-c", "print(" + repr(json.dumps(counts)) + ")"]
+        spec["retry_note"] = "added remote readback"
+        third = service_verify(["run", "--input", "-"], spec)["result"]
+        assert third["passed"] and third["execution_round"] == 3, third
+        assert third["verify_cmd"]["ok"] and secret not in json.dumps(third), third
+        saved = evidence.load_service(root, "rounds")
+        assert [r["passed"] for r in saved["history"]] == [False, False, True]
+        assert common.SHA.fullmatch(third["execution"]["input_digest"])
+        assert common.SHA.fullmatch(third["http_suite"]["result"]["report_sha256"])
+        assert saved["result"]["temporary_evidence"]["files"] == evidence.temporary_files(root, "rounds", ["verify.py"])
+        assert secret not in evidence.service_location(root, "rounds").read_text(encoding="utf8")
+        try:
+            common.register_secrets(dict(Token=1))
+            metadata = dict(id="run1", input_digest="1" * 64, result="passed", report="task1.md",
+                            selected=dict(id="value1"), message="value1")
+            safe = common.safe_value(metadata, protocol=True)
+            assert all(safe[key] == metadata[key] for key in ("id", "input_digest", "result", "report"))
+            assert "1" not in safe["selected"]["id"] and "1" not in safe["message"]
+            assert "1" not in common.safe_value(dict(id="value1"))["id"]
+        finally:
+            common.RUNTIME_SECRETS.clear()
+        final = checkpoint(root, "finish-test", "rounds")["result"]
+        report = Path(final["report"]).read_text(encoding="utf8")
+        assert "第 1 轮" in report and "第 3 轮" in report and "added remote readback" in report
+        assert "remote-check-record" in report and "remote readback" in report
+        assert secret not in report
+        assert not (root / ".lxl-skills/evidence").exists()
+        assert not (root / ".lxl-skills/state").exists()
+        assert (root / ".lxl-skills/profile.json").read_text() == "keep profile"
+        assert (root / ".lxl-skills/knowledge.md").exists() and (root / ".lxl-skills/improvements/note.md").exists()
+
+
+def test_overlapping_redaction_and_scope_identity():
+    from lxl_checkpoint import common, evidence
+    try:
+        common.register_secrets(dict(Password="fixture.key", Token="fixture.key-private-tail"))
+        assert common.redact_text("fixture.key-private-tail fixture.key") == "*** ***"
+        assert common.redact_text("fixture.key-private-tail-extra", ["fixture.key-private-tail-extra"]) == "***"
+        assert common.redact_secrets("a+b-tail", ["a+b", "a+b-tail"], replacement="x\\y") == "x\\y"
+        rows = evidence.cleanup_scope([dict(id="remote", target="fixture.key-private-tail")])
+        safe = common.safe_value(dict(cleanup_scope=rows, target="fixture.key-private-tail"), protocol=True)
+        assert "fixture.key" not in json.dumps(safe) and safe["cleanup_scope"][0]["target"] == "***"
+        inherited = evidence.cleanup_scope([], safe["cleanup_scope"])
+        assert evidence.verify_scope(inherited, dict(scopes=[dict(id="remote", target="fixture.key-private-tail",
+            remaining=0, source="readback")]))
+        try:
+            evidence.cleanup_scope([dict(id="remote", target="different")], inherited)
+        except common.StateError as exc:
+            assert exc.code == "CLEANUP_PENDING"
+        else:
+            raise AssertionError("redacted target can be replaced")
+        legacy = evidence.cleanup_scope([], [dict(id="old", target="legacy-target", status="verified_zero")])
+        assert evidence.verify_scope(legacy, dict(scopes=[dict(id="old", target="legacy-target", remaining=0, source="readback")]))
+    finally:
+        common.RUNTIME_SECRETS.clear()
+
+
+def test_service_binding_changes_reject_old_results():
+    from argparse import Namespace
+    from unittest.mock import patch
+    import service_verify as sv
+    from lxl_checkpoint import evidence
+    for change in ("unchanged", "updated", "deleted", "created"):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            state = root / ".lxl-skills/state/binding.md"
+            if change != "created":
+                write(state, "state-before")
+            before = evidence.binding(root, "binding")
+            spec = dict(root=str(root), task_id="binding", http_suite=dict(payload=dict(suite=dict(task_id="binding"))))
+            def run(args, prepared, profile):
+                if change == "deleted":
+                    state.unlink()
+                elif change != "unchanged":
+                    write(state, "state-after")
+                return dict(passed=True, failures=[], execution=prepared["_execution"])
+            with patch.object(sv, "load_json_input", return_value=spec), patch.object(sv, "_run_spec", side_effect=run):
+                result = sv.op_run(Namespace(input="-", profile=False, diagnostics=False))
+            saved = evidence.load_service(root, "binding")
+            assert result["passed"] is (change == "unchanged"), (change, result)
+            assert saved["binding"] == before and saved["history"][-1]["passed"] == result["passed"]
+            assert bool(result["failures"]) is (change != "unchanged")
+
+
+def test_benchmark_detects_full_workflow_regressions():
+    from benchmark import regressions
+    baseline = dict(curl=dict(median_ms=100, p95_ms=200), python_peak_bytes=1000,
+                    workflow=dict(normal=dict(median_ms=1000, p95_ms=2000)))
+    assert regressions(baseline, baseline) == []
+    for result, expected in ((dict(baseline, curl=dict(median_ms=126, p95_ms=200)), "curl.median_ms"),
+            (dict(baseline, workflow=dict(normal=dict(median_ms=1000, p95_ms=3001))), "workflow.normal.p95_ms"),
+            (dict(baseline, python_peak_bytes=1101), "python_peak_bytes"),
+            (dict(baseline, workflow={}), "workflow.normal")):
+        assert any(expected in row for row in regressions(result, baseline))
+
+
 def main():
     # Windows CI 默认 cp1252，打印中文失败信息会二次崩溃并掩盖真因。
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     tests = [
+        test_overlapping_redaction_and_scope_identity,
+        test_service_binding_changes_reject_old_results,
+        test_benchmark_detects_full_workflow_regressions,
+        test_preflight_paths_and_secret_exits,
+        test_profile_retry_tracks_startup_files,
+        test_project_requirement_checkpoint_gate,
+        test_service_round_history_and_cleanup_scope,
         test_legacy_stage_rules_history,
         test_stdin_windows_encoding_and_check_ports_formats,
         test_git_bash_install_arguments,

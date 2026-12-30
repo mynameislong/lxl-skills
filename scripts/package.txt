@@ -1,7 +1,5 @@
 SKILL.md
 LICENSE
-USAGE.md
-CHANGELOG.md
 agents/openai.yaml
 agents/reviewer.md
 agents/verifier.md
@@ -15,8 +13,6 @@ references/templates.md
 references/test-report.md
 workflows/l1-lite.md
 workflows/l2-full.md
-scripts/install.ps1
-scripts/install.sh
 scripts/checkpoint.py
 scripts/lxl_checkpoint/__init__.py
 scripts/lxl_checkpoint/common.py
@@ -28,11 +24,10 @@ scripts/lxl_checkpoint/deadlines.py
 scripts/lxl_checkpoint/profile.py
 scripts/lxl_checkpoint/evolve.py
 scripts/lxl_checkpoint/verification.py
+scripts/lxl_checkpoint/configuration.py
 scripts/http_suite.py
 scripts/lxl_checkpoint/process_tree.py
 scripts/service_verify.py
-scripts/benchmark.py
-scripts/selftest.py
 scripts/package.txt
 references/questions.md
 references/task-control.md

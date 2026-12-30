@@ -9,22 +9,24 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 if __package__:
-    from .lxl_checkpoint import deadlines, evidence, common
+    from .lxl_checkpoint import deadlines, evidence, common, configuration
     from .lxl_checkpoint.process_tree import start_service, stop_service, run_managed
     from .lxl_checkpoint.verification import evaluate_expected, json_equal, json_path as dot_lookup, validate_expected
 else:
-    from lxl_checkpoint import deadlines, evidence, common
+    from lxl_checkpoint import deadlines, evidence, common, configuration
     from lxl_checkpoint.process_tree import start_service, stop_service, run_managed
     from lxl_checkpoint.verification import evaluate_expected, json_equal, json_path as dot_lookup, validate_expected
 
@@ -33,6 +35,8 @@ SENSITIVE_KEY_HINTS = common.SENSITIVE_KEY_HINTS
 AUTH_SCHEME_RE = common.AUTH_SCHEME_RE
 mask_string = common.mask_string
 redact_text = common.redact_text
+strip_jsonc = configuration.strip_jsonc
+mask_value = configuration.mask_value
 
 
 class VerifyError(Exception):
@@ -49,80 +53,6 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def strip_jsonc(text: str) -> str:
-    """按字符扫描移除 JSONC 中的 //、/* */ 注释及尾逗号，避免误伤字符串内的 http:// 等内容。"""
-    out = []
-    n = len(text)
-    i = 0
-    in_string = False
-    escaped = False
-    while i < n:
-        ch = text[i]
-        if in_string:
-            out.append(ch)
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            i += 1
-            continue
-        if ch == '"':
-            in_string = True
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            i += 2
-            while i < n and text[i] not in ("\r", "\n"):
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
-            i += 2
-            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
-                i += 1
-            i = i + 2 if i + 1 < n else n
-            continue
-        out.append(ch)
-        i += 1
-
-    cleaned = "".join(out)
-    # 再次按字符串边界移除对象/数组末尾多余逗号。
-    res = []
-    m = len(cleaned)
-    j = 0
-    in_string = False
-    escaped = False
-    while j < m:
-        ch = cleaned[j]
-        if in_string:
-            res.append(ch)
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            j += 1
-            continue
-        if ch == '"':
-            in_string = True
-            res.append(ch)
-            j += 1
-            continue
-        if ch == ",":
-            k = j + 1
-            while k < m and cleaned[k] in " \t\r\n":
-                k += 1
-            if k < m and cleaned[k] in "}]":
-                j += 1
-                continue
-        res.append(ch)
-        j += 1
-    return "".join(res)
-
-
 def _collect_secret_headers(headers: dict | None) -> list[str]:
     secrets = []
     for k, v in (headers or {}).items():
@@ -134,28 +64,16 @@ def _collect_secret_headers(headers: dict | None) -> list[str]:
     return secrets
 
 
-def mask_value(value, key: str = ""):
-    if isinstance(value, dict):
-        return {k: mask_value(v, str(k)) for k, v in value.items()}
-    if isinstance(value, list):
-        return [mask_value(v, key) for v in value]
-    if isinstance(value, str):
-        return mask_string(value, key)
-    return value
-
-
 def op_parse_config(args):
     path = Path(args.file)
     if not path.is_file():
         bad("FILE_NOT_FOUND", f"配置文件不存在：{args.file}")
     try:
-        raw = path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeError) as exc:
-        bad("CONFIG_READ_FAILED", str(exc))
-    try:
-        data = json.loads(strip_jsonc(raw))
+        data = configuration.read_jsonc(path)
     except json.JSONDecodeError as exc:
         bad("INVALID_JSONC", f"解析配置失败：{exc}")
+    except (OSError, UnicodeError) as exc:
+        bad("CONFIG_READ_FAILED", str(exc))
     masked = mask_value(data)
     if args.key:
         found, val = dot_lookup(masked, args.key)
@@ -363,11 +281,13 @@ def _python_env(dotnet_env=None) -> dict[str, str]:
     parts = [p for p in cur_path.split(os.pathsep) if p] if cur_path else []
     if not parts or os.path.normcase(parts[0]) != os.path.normcase(py_dir):
         env[path_key] = py_dir + (os.pathsep + cur_path if cur_path else "")
+    module_dir = str(Path(__file__).resolve().parent)
+    env["PYTHONPATH"] = module_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     return env
 
 
 def _run_aux_cmd(cmd, cwd: str | None, *, env, timeout: float = 60.0,
-                 redact_secrets: list[str] | None = None) -> dict:
+                 redact_secrets: list[str] | None = None, capture_json=False) -> dict:
     if isinstance(cmd, str):
         proc = run_managed(cmd, shell=True, cwd=cwd, env=env, timeout=timeout)
     elif isinstance(cmd, list) and cmd:
@@ -377,12 +297,20 @@ def _run_aux_cmd(cmd, cwd: str | None, *, env, timeout: float = 60.0,
         proc = run_managed(args, cwd=cwd, env=env, timeout=timeout)
     else:
         bad("INVALID_INPUT", "命令必须是非空数组或字符串")
-    return {
+    stdout = _decode_output(proc.stdout)
+    result = {
         "exit_code": proc.returncode,
         "ok": proc.returncode == 0,
-        "stdout": redact_text(_decode_output(proc.stdout)[-2000:], redact_secrets),
-        "stderr": redact_text(_decode_output(proc.stderr)[-2000:], redact_secrets),
+        "stdout": redact_text(stdout, redact_secrets)[-2000:],
+        "stderr": redact_text(_decode_output(proc.stderr), redact_secrets)[-2000:],
     }
+    if capture_json:
+        lines = stdout.strip().splitlines()
+        try:
+            result["_json"] = json.loads(lines[-1]) if lines else None
+        except json.JSONDecodeError:
+            result["_json"] = None
+    return result
 
 
 def _tail_file(path: Path, max_lines: int) -> str:
@@ -531,6 +459,7 @@ def _apply_profile_defaults(spec):
     if not raw_root:
         bad("INVALID_INPUT", "使用项目画像需要提供 root 或 cwd")
     project = Path(raw_root).resolve()
+    spec.setdefault("root", str(project))
     info = profile_mod.read_profile(project)
     if not info.get("present"):
         bad("PROFILE_NOT_FOUND", "项目画像不存在，请先运行 init-profile 并确认保存")
@@ -538,13 +467,16 @@ def _apply_profile_defaults(spec):
         bad("PROFILE_STALE", f"项目画像已过期，请先重新核实并更新（changed={info.get('changed_configs')}, "
                              f"missing={info.get('missing_configs')}, unverified={info.get('unverified_configs')}）")
     prof = info["profile"]
-    if not spec.get("cwd"):
-        spec["cwd"] = str(project)
     start_cmd = None
     if not spec.get("cmd"):
         start_cmd = _split_cmd((prof.get("commands") or {}).get("start"))
         if start_cmd:
+            # 画像中的 DLL 路径以项目根为准，显式服务 cwd 也不能改变其归属。
+            if (len(start_cmd) >= 2 and Path(start_cmd[0]).stem.lower() == "dotnet"
+                    and start_cmd[1].lower().endswith(".dll") and not Path(start_cmd[1]).is_absolute()):
+                start_cmd[1] = str(project / start_cmd[1])
             spec["cmd"] = start_cmd
+    _normalize_paths(spec)
     if not spec.get("ports") and prof.get("ports"):
         spec["ports"] = list(prof["ports"])
     ports = spec.get("ports") or []
@@ -581,14 +513,179 @@ def _apply_profile_defaults(spec):
     }
 
 
+def _normalize_paths(spec):
+    """只规范已声明目录和入口，不查找父项目、不执行命令。"""
+    nested = spec.get("http_suite")
+    raw_root = spec.get("root") or (nested.get("root") if isinstance(nested, dict) else None)
+    project = Path(raw_root).resolve() if raw_root else None
+    if project and not project.is_dir():
+        bad("INVALID_ROOT", f"项目根目录不存在：{project}")
+    if project:
+        spec["root"] = str(project)
+    raw_cwd = spec.get("cwd")
+    cwd = Path(raw_cwd) if raw_cwd else (project or Path.cwd())
+    if not cwd.is_absolute():
+        cwd = (project or Path.cwd()) / cwd
+    cmd = spec.get("cmd")
+    if (not raw_cwd and isinstance(cmd, list) and len(cmd) > 1
+            and Path(str(cmd[0])).stem.lower() == "dotnet" and str(cmd[1]).lower().endswith(".dll")):
+        dll = Path(str(cmd[1]))
+        dll = dll if dll.is_absolute() else cwd / dll
+        cwd = dll.parent
+        spec["cmd"] = [cmd[0], dll.name, *cmd[2:]]
+    spec["cwd"] = str(cwd.resolve())
+    for stage in ("setup", "verify", "cleanup"):
+        key = stage + "_cwd"
+        raw = spec.get(key)
+        aux = Path(raw) if raw else (project or cwd)
+        spec[key] = str((aux if aux.is_absolute() else (project or cwd) / aux).resolve())
+    return spec
+
+
+def _preflight_command(cmd, cwd, label):
+    if not Path(cwd).is_dir():
+        bad("INVALID_CWD", f"{label} 工作目录不存在：{cwd}")
+    if cmd is None:
+        return
+    if not isinstance(cmd, (list, str)) or not cmd:
+        bad("INVALID_INPUT", f"{label} 必须是非空命令")
+    # 复合 shell 表达式不能当成文件路径；这种情况只检查明确的 cwd。
+    if isinstance(cmd, str) and any(x in cmd for x in ("|", ";", "&&", "$", "%", "`")):
+        return
+    parts = _split_cmd(cmd)
+    if not parts:
+        bad("INVALID_INPUT", f"{label} 命令为空")
+    exe = parts[0]
+    name = Path(exe).stem.lower()
+    if name not in ("python", "python3") and not (Path(cwd) / exe).is_file() and not shutil.which(exe):
+        bad("COMMAND_NOT_FOUND", f"{label} 可执行文件不存在：{exe}")
+    entry = None
+    if name.startswith("python"):
+        if "-c" not in parts and "-m" not in parts:
+            skip = False
+            for item in parts[1:]:
+                if skip:
+                    skip = False
+                elif item in ("-X", "-W"):
+                    skip = True
+                elif not item.startswith("-"):
+                    entry = item
+                    break
+    elif name == "dotnet":
+        if len(parts) > 1 and parts[1].lower().endswith(".dll"):
+            entry = parts[1]
+        elif "--project" in parts:
+            index = parts.index("--project") + 1
+            entry = parts[index] if index < len(parts) else None
+    elif name in ("pwsh", "powershell"):
+        flags = [p.lower() for p in parts]
+        if "-file" in flags and flags.index("-file") + 1 < len(parts):
+            entry = parts[flags.index("-file") + 1]
+    elif name in ("node", "bash", "sh") and len(parts) > 1 and not parts[1].startswith("-"):
+        entry = parts[1]
+    if entry and not (Path(cwd) / entry).exists():
+        bad("ENTRY_NOT_FOUND", f"{label} 入口不存在：{Path(cwd) / entry}")
+
+
 def op_run(args):
+    spec = load_json_input(args.input)
+    nested = spec.get("http_suite") or {}
+    if not isinstance(nested, dict):
+        bad("INVALID_INPUT", "http_suite 必须是对象")
+    suite = (nested.get("payload") or {}).get("suite") or {}
+    task = spec.get("task_id") or suite.get("task_id")
+    if task is not None and (not isinstance(task, str) or not common.TASK.fullmatch(task)):
+        bad("INVALID_TASK_ID", "任务编号无效")
+    if spec.get("task_id") and suite.get("task_id") and spec["task_id"] != suite["task_id"]:
+        bad("INVALID_INPUT", "外层与嵌套批测任务编号不一致")
+    raw_root = spec.get("root") or nested.get("root") or spec.get("cwd")
+    project = Path(raw_root).resolve() if raw_root else None
+    if spec.get("root") and nested.get("root") and project != Path(nested["root"]).resolve():
+        bad("INVALID_ROOT", "外层与嵌套批测项目根不一致")
+    bound = evidence.binding(project, task) if project and project.is_dir() and task else None
+    if project and project.is_dir() and task and (suite or bound is not None):
+        with evidence.service_guard(project, task):
+            return _run_recorded(args, spec, suite, task, project, bound)
+    return _run_recorded(args, spec, suite, task, project, bound)
+
+
+def _run_recorded(args, spec, suite, task, project, bound):
+    previous = evidence.load_service(project, task) if project and task else None
+    profile_applied = preparation_error = None
+    try:
+        if getattr(args, "profile", False) or spec.get("use_profile") is True:
+            profile_applied = _apply_profile_defaults(spec)
+        else:
+            _normalize_paths(spec)
+    except Exception as exc:
+        preparation_error = exc  # 解析失败同样保留轮次，不能执行服务。
+    common.register_secrets(spec.get("env", {}))
+    for name in ("cmd", "setup_cmd", "verify_cmd", "cleanup_cmd"):
+        parts = _split_cmd(spec.get(name))
+        for index, part in enumerate(parts[:-1]):
+            if part.lstrip("-").lower() in common.SENSITIVE_KEY_HINTS:
+                common.RUNTIME_SECRETS.add(parts[index + 1])
+    common.RUNTIME_SECRETS.update(x for x in spec.get("redact", []) if isinstance(x, str) and x)
+    # 只 stat 已声明的入口/配置，使原路径脚本修复、画像更新也属于输入变化。
+    inputs = []
+    if project:
+        files = [project / source for source in spec.get("secret_config_files", []) if isinstance(source, str)]
+        if suite.get("config_source"):
+            files.append(project / suite["config_source"])
+        if getattr(args, "profile", False) or spec.get("use_profile"):
+            files.append(project / ".lxl-skills/profile.json")
+        for name in ("cmd", "setup_cmd", "verify_cmd", "cleanup_cmd"):
+            raw_cwd = spec.get("cwd") if name == "cmd" else spec.get(name.replace("_cmd", "_cwd"))
+            directory = project / raw_cwd if raw_cwd else project
+            for part in _split_cmd(spec.get(name)):
+                if Path(part).suffix.lower() in (".py", ".ps1", ".sh", ".js", ".dll", ".csproj"):
+                    files.append(directory / part)
+        for path in files:
+            try:
+                stat = path.stat()
+                inputs.append((str(path), stat.st_mtime_ns, stat.st_size))
+            except OSError:
+                inputs.append((str(path), None, None))
+    execution = dict(id=uuid.uuid4().hex, at=utc_now(), input_digest=evidence.digest([spec, inputs]),
+                     retry_note=spec.get("retry_note", ""))
+    result = None
+    try:
+        history = (previous or {}).get("history", [])
+        if len(history) >= 2 and all(not r.get("passed") and
+                r.get("execution", {}).get("input_digest") == execution["input_digest"] for r in history[-2:]):
+            bad("NO_PROGRESS", "连续两轮相同输入失败，请核实根因并改变输入或补充 retry_note 新依据")
+        if preparation_error:
+            raise preparation_error
+        prior_scopes = (previous or {}).get("result", {}).get("cleanup_scope", [])
+        spec["_cleanup_scope"] = evidence.cleanup_scope(spec.get("cleanup_scope", []), prior_scopes)
+        spec["_execution"] = execution
+        result = _run_spec(args, spec, profile_applied)
+        return result
+    except Exception as exc:
+        result = dict(passed=False, failures=[str(exc)], execution=execution,
+                      cleanup_scope=spec.get("_cleanup_scope", (previous or {}).get("result", {}).get("cleanup_scope", [])))
+        if isinstance(exc, common.StateError):
+            raise VerifyError(exc.code, str(exc)) from exc
+        raise
+    finally:
+        if result is not None:
+            execution["directories"] = {k: spec[k] for k in ("root", "cwd", "setup_cwd", "verify_cwd", "cleanup_cwd") if k in spec}
+            execution["command"] = spec.get("cmd")
+            result.update(common.safe_value(result, protocol=True))
+            if project and project.is_dir() and task and (suite or previous or bound is not None):
+                try:
+                    saved = evidence.save_service(project, task, result, previous, expected_binding=bound)
+                    if saved:
+                        result["execution_round"] = len(saved["history"])
+                except (common.StateError, OSError) as exc:
+                    result["passed"] = False
+                    result["failures"].append(common.redact_text(f"服务验收缓存写入失败：{exc}"))
+
+
+def _run_spec(args, spec, profile_applied=None):
     diagnostics = getattr(args, "diagnostics", False)
     run_started = time.perf_counter() if diagnostics else None
     timing = {} if diagnostics else None
-    spec = load_json_input(args.input)
-    profile_applied = None
-    if getattr(args, "profile", False) or spec.get("use_profile") is True:
-        profile_applied = _apply_profile_defaults(spec)
     if not isinstance(spec.get("cases", []), list):
         bad("INVALID_CASE", "cases 必须是数组")
     spec["cases"] = [normalize_case(case) for case in spec.get("cases", [])]
@@ -596,10 +693,19 @@ def op_run(args):
     if not isinstance(cmd, list) or not cmd:
         bad("INVALID_INPUT", "run 需要非空数组 cmd")
     cmd = [str(x) for x in cmd]
+    for name in ("cmd", "setup_cmd", "verify_cmd", "cleanup_cmd"):
+        if name == "cmd" or spec.get(name) is not None:
+            _preflight_command(spec.get(name), spec["cwd" if name == "cmd" else name.replace("_cmd", "_cwd")], name)
+    config_files = spec.get("secret_config_files", [])
+    if not isinstance(config_files, list):
+        bad("INVALID_INPUT", "secret_config_files 必须是路径数组")
+    for source in config_files:
+        try:
+            configuration.read_jsonc(Path(spec.get("root") or spec["cwd"]) / source)
+        except (ValueError, OSError) as exc:
+            bad("CONFIG_READ_FAILED", str(exc))
     env, dotnet_env = _service_environment(cmd, spec)
-    cwd = spec.get("cwd")
-    if cwd is not None and not Path(cwd).is_dir():
-        bad("INVALID_CWD", f"工作目录不存在：{cwd}")
+    cwd = spec["cwd"]
     ports = parse_ports(spec.get("ports") or [])
     if not ports:
         bad("INVALID_INPUT", "run 至少需要声明一个监听端口 ports")
@@ -625,6 +731,8 @@ def op_run(args):
     )
     if writes and not has_cleanup_cmd:
         bad("CLEANUP_REQUIRED", "业务写入须配置 cleanup_cmd 并返回实际残留数量（末行 JSON {\"remaining\":0}）")
+    if any(r["status"] != "verified_zero" for r in spec["_cleanup_scope"]) and not has_cleanup_cmd:
+        bad("CLEANUP_REQUIRED", "存在未回查的清理范围，须配置 cleanup_cmd 逐项核实")
     http_headers = ready.get("http_headers") or {}
     http_body = ready.get("http_body")
     http_expect = ready.get("http_expect_status", [200])
@@ -642,9 +750,10 @@ def op_run(args):
     suite_external_cleanup = False
     if http_suite_cfg:
         outer_timeout = suite_timeout(http_suite_cfg)
-        suite_root = http_suite_cfg.get("root") or cwd
+        suite_root = http_suite_cfg.get("root") or spec.get("root") or cwd
         suite_payload = dict(http_suite_cfg["payload"])
-        raw_suite = suite_payload["suite"]
+        raw_suite = dict(suite_payload["suite"])
+        raw_suite["redact"] = list(raw_suite.get("redact", [])) + sorted(common.RUNTIME_SECRETS)
         suite_cases = raw_suite.get("cases") if isinstance(raw_suite.get("cases"), list) else []
         suite_has_writes = any(
             isinstance(c, dict) and (
@@ -706,12 +815,16 @@ def op_run(args):
 
     registered = None
     if "temporary_files" in spec:
-        if not bound_root or not bound_task:
-            bad("INVALID_INPUT", "登记临时文件需要 root 和 task_id")
-        try:
-            registered = evidence.temporary_files(Path(bound_root).resolve(), bound_task, spec["temporary_files"])
-        except common.StateError as exc:
-            bad(exc.code, str(exc))
+        temp_files = spec["temporary_files"]
+        if not isinstance(temp_files, list):
+            bad("INVALID_INPUT", "temporary_files 必须是数组")
+        if temp_files:
+            if not bound_root or not bound_task:
+                bad("INVALID_INPUT", "登记临时文件需要 root 和 task_id")
+            try:
+                registered = evidence.temporary_files(Path(bound_root).resolve(), bound_task, temp_files)
+            except common.StateError as exc:
+                bad(exc.code, str(exc))
 
     # 允许显式收紧整轮预算，默认按原各阶段限额估算，清理始终另计。
     budget = float(spec.get("run_timeout", tcp_timeout + max(1, http_retries) * (http_timeout + retry_interval)
@@ -750,6 +863,8 @@ def op_run(args):
 
     result = {
         "passed": False,
+        "execution": spec["_execution"],
+        "cleanup_scope": spec["_cleanup_scope"],
         "process": {
             "cmd": cmd,
             "cwd": cwd,
@@ -852,7 +967,7 @@ def op_run(args):
                 setup_cmd = spec.get("setup_cmd")
                 setup_ok = True
                 if setup_cmd:
-                    setup_res = _run_aux_cmd(setup_cmd, cwd=spec.get("setup_cwd") or cwd, env=aux_env,
+                    setup_res = _run_aux_cmd(setup_cmd, cwd=spec["setup_cwd"], env=aux_env,
                                              timeout=remaining(spec.get("setup_timeout", 60.0)),
                                              redact_secrets=redact_secrets)
                     result["setup"] = setup_res
@@ -920,7 +1035,7 @@ def op_run(args):
                     if verify_cmd and (not http_suite_cfg or (
                             result["http_suite"].get("ok")
                             and (result["http_suite"].get("result") or {}).get("result") == "passed")):
-                        vres = _run_aux_cmd(verify_cmd, cwd=spec.get("verify_cwd") or cwd, env=aux_env,
+                        vres = _run_aux_cmd(verify_cmd, cwd=spec["verify_cwd"], env=aux_env,
                                             timeout=remaining(spec.get("verify_timeout", 120.0)),
                                             redact_secrets=redact_secrets)
                         result["verify_cmd"] = vres
@@ -943,21 +1058,19 @@ def op_run(args):
             cleanup_cmd = spec.get("cleanup_cmd")
             if cleanup_cmd:
                 try:
-                    cres = _run_aux_cmd(cleanup_cmd, cwd=spec.get("cleanup_cwd") or cwd, env=aux_env,
+                    cres = _run_aux_cmd(cleanup_cmd, cwd=spec["cleanup_cwd"], env=aux_env,
                                         timeout=float(spec.get("cleanup_timeout", 60.0)),
-                                        redact_secrets=redact_secrets)
+                                        redact_secrets=redact_secrets, capture_json=True)
+                    counts = cres.pop("_json", None)
                     result["cleanup"] = cres
-                    if writes and cres["ok"]:
-                        last = cres["stdout"].strip().splitlines()
-                        try:
-                            counts = json.loads(last[-1]) if last else {}
-                        except json.JSONDecodeError:
-                            counts = None
-                        if not isinstance(counts, dict) or not json_equal(counts.get("remaining"), 0):
+                    if (writes or result["cleanup_scope"]) and cres["ok"]:
+                        if writes and (not isinstance(counts, dict) or not json_equal(counts.get("remaining"), 0)):
                             result["failures"].append("未取得实测零残留证据")
-                        else:
+                        elif writes:
                             result["data_cleanup"] = "verified_zero"
                             cres["remaining"] = 0
+                        if not evidence.verify_scope(result["cleanup_scope"], counts):
+                            result["failures"].append("仍有未回查的清理范围，不能以本地核零代替")
                     if not cres["ok"]:
                         result["failures"].append(f"cleanup_cmd 失败，exit_code={cres['exit_code']}")
                 except Exception as exc:
@@ -1036,14 +1149,6 @@ def op_run(args):
         except (common.StateError, http_suite.SuiteError, OSError) as exc:
             result["passed"] = False
             result["failures"].append(f"服务验收记录未确认：{exc}")
-    if bound_task and bound_root:
-        proj = Path(bound_root).resolve()
-        if http_suite_cfg or evidence.binding(proj, bound_task) is not None:
-            try:
-                evidence.save_service(proj, bound_task, result)
-            except (common.StateError, OSError) as exc:
-                result["failures"].append(f"服务验收缓存写入失败：{exc}")
-                result["passed"] = False
     if diagnostics:
         timing["total"] = round((time.perf_counter() - run_started) * 1000, 3)
         result["diagnostics"] = {"timing_ms": timing}
@@ -1055,6 +1160,7 @@ def op_template(args):
         result = {
             "mode": "l2",
             "template": {
+                "root": "<项目根目录绝对路径>",
                 "cmd": ["<启动命令>", "<入口参数>"],
                 "cwd": "<项目启动目录绝对路径>",
                 "ports": [8080],
@@ -1066,6 +1172,8 @@ def op_template(args):
                     "http_timeout": 15,
                 },
                 "data_writes": False,
+                "secret_config_files": [],
+                "cleanup_scope": [],
                 "setup_cmd": None,
                 "http_suite": {
                     "root": "<项目绝对路径>",
@@ -1094,8 +1202,12 @@ def op_template(args):
                 "cleanup_cmd": None,
             },
             "notes": [
+                "root 固定项目根；cwd 为服务目录；辅助目录缺省为 root，显式 setup_cwd/verify_cwd/cleanup_cwd 优先",
+                "secret_config_files 填已核实的敏感 JSONC 配置相对路径，仅进程内读取并脱敏输出",
+                "cleanup_scope 按 id/target 登记实际副作用；cleanup_cmd 末行 scopes 须逐项返回 id/target/remaining=0/source",
                 "查询型 POST 探活须显式设置 ready.http_method='POST' 与 ready.mode='read_only'",
                 "config_source 须相对 http_suite.root（多项目仓库写 <HostDir>/appsettings.json）",
+                "只读预检回看响应结构用顶层 cases 配 include_body=true，勿用正式 task_id 跑临时 http_suite",
                 "含写用例且无 HTTP 物理删除接口时，配置外层 cleanup_cmd（末行输出 JSON {\"remaining\":0}）即可托管嵌套 http_suite 清理",
                 "纯 HTTP 清理除 RESTful GET 回查外，也支持 body 传 {{case.id}} 与 cleanup_contract.verify_method='POST' + verify_body",
             ],
@@ -1115,6 +1227,11 @@ def op_template(args):
                      expected={"status": 200, "json_equals": {"data.code": "<本任务唯一编号>"}}),
             ]
             result["notes"].insert(0, "按已确认场景替换占位符和断言。同一编号的查询也要明确 depends_on。")
+            result["acceptance_matrix"] = {
+                "write": ["写入后查询回显", "未传字段", "显式空值", "已确认的长度上下界", "旧能力回归"],
+                "query": ["精确命中", "子串命中（需求要求时）", "不命中", "原有筛选排序分页"],
+                "note": "仅采用适用且已确认的语义；未确认的空值或长度口径先核对，不为测试修改业务",
+            }
         return result
     if getattr(args, "scenario", None) == "write-read":
         bad("INVALID_INPUT", "写后查询模板请使用 --mode l2")
@@ -1138,6 +1255,7 @@ def op_template(args):
                     "mode": "read_only",
                     "method": "POST",
                     "path": "/api/items",
+                    "include_body": True,
                     "body": {"pageIndex": 1, "pageSize": 10, "sortOrder": 1},
                     "expected": {
                         "status": 200,
@@ -1231,7 +1349,6 @@ def op_init_profile(args):
     if slns or csprojs:
         stack = "dotnet"
         build_target = slns[0].relative_to(root).as_posix() if slns else csprojs[0].relative_to(root).as_posix()
-        commands["build"] = f"dotnet build {build_target} --nologo -v q -clp:Summary;ErrorsOnly"
         for proj in csprojs:
             try:
                 xml = proj.read_text(encoding="utf-8-sig", errors="replace")
@@ -1252,7 +1369,6 @@ def op_init_profile(args):
                                (proj_path.parent, proj_path.parent / "Properties")]
             if not slns:
                 build_target = proj_path.relative_to(root).as_posix()
-                commands["build"] = f"dotnet build {build_target} --nologo -v q -clp:Summary;ErrorsOnly"
             tfm_m = re.search(r"<TargetFramework>([^<]+)</TargetFramework>", xml)
             asm_m = re.search(r"<AssemblyName>([^<]+)</AssemblyName>", xml)
             tfm = tfm_m.group(1).strip() if tfm_m else "net8.0"
@@ -1260,6 +1376,7 @@ def op_init_profile(args):
             host_rel = proj_path.parent.relative_to(root).as_posix()
             dll_rel = f"{host_rel}/bin/Debug/{tfm}/{asm}.dll" if host_rel != "." else f"bin/Debug/{tfm}/{asm}.dll"
             commands["start"] = f"dotnet {dll_rel}"
+        commands["build"] = f'dotnet build {build_target} --nologo -v q "-clp:Summary;ErrorsOnly"'
     elif pkg_jsons:
         stack = "node"
         try:
@@ -1413,15 +1530,13 @@ if __name__ == "__main__":
         print(json.dumps({"ok": True, "result": _res}, ensure_ascii=True, separators=(",", ":")))
         if _strict_exit and isinstance(_res, dict) and _res.get("passed") is False:
             raise SystemExit(1)
-    except VerifyError as exc:
-        error = {"code": exc.code, "message": str(exc)}
+    except (VerifyError, common.StateError) as exc:
+        error = {"code": exc.code, "message": redact_text(str(exc))}
         if getattr(exc, "recovery", None):
-            error["recovery"] = exc.recovery
+            error["recovery"] = common.safe_value(exc.recovery, protocol=True)
         print(json.dumps({"ok": False, "error": error}, ensure_ascii=True, separators=(",", ":")))
         raise SystemExit(2)
     except Exception as exc:
-        if os.environ.get("LXL_DEBUG") == "1":
-            raise
-        print(json.dumps({"ok": False, "error": {"code": "INTERNAL_ERROR", "message": str(exc)}},
+        print(json.dumps({"ok": False, "error": {"code": "INTERNAL_ERROR", "message": redact_text(str(exc))}},
                          ensure_ascii=True, separators=(",", ":")))
         raise SystemExit(2)

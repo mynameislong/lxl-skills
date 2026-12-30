@@ -4,6 +4,7 @@ import json
 import os
 import re
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from . import common
 
@@ -57,15 +58,83 @@ def service_location(project, task):
     return folder / (digest(str(task).casefold()) + ".service.json")
 
 
-def save_service(project, task, result):
-    """自动落盘本任务脱敏服务验收结果，供 checkpoint finish 免手抄自动衔接。"""
+@contextmanager
+def service_guard(project, task):
+    """同任务服务轮次及交付互斥，不等待、不启动额外进程。"""
+    folder = common.directory(project, True)
+    try:
+        with common.lock(folder, ".service-" + digest(str(task).casefold())[:32]):
+            yield
+    finally:
+        common.remove_empty(folder)
+
+
+def cleanup_scope(declared, previous=None):
+    """省略字段不能消除历史上尚未回查的外部副作用。"""
+    if not isinstance(declared, list):
+        common.bad("INVALID_INPUT", "cleanup_scope 必须是数组")
+    rows = {r["id"]: dict(id=r["id"], target=r["target"], status="pending",
+                         target_sha256=r.get("target_sha256") or digest(r["target"])) for r in previous or []}
+    seen = set()
+    for row in declared:
+        if (not isinstance(row, dict) or any(not isinstance(row.get(k), str) or not row[k].strip()
+                for k in ("id", "target")) or row["id"] in seen):
+            common.bad("INVALID_INPUT", "清理范围须提供唯一 id 和 target")
+        key = row["id"]
+        target_sha256 = digest(row["target"])
+        if key in rows and rows[key]["target_sha256"] != target_sha256:
+            common.bad("CLEANUP_PENDING", "历史清理目标不能替换，请为新目标登记其他 id")
+        seen.add(key)
+        rows[key] = dict(id=key, target=row["target"],
+                         target_sha256=target_sha256, status="pending")
+    return list(rows.values())
+
+
+def verify_scope(rows, counts):
+    claims = counts.get("scopes", []) if isinstance(counts, dict) else []
+    if not isinstance(claims, list):
+        claims = []
+    for row in rows:
+        matches = [r for r in claims if isinstance(r, dict) and r.get("id") == row["id"]]
+        claim = matches[0] if len(matches) == 1 else {}
+        if (digest(claim.get("target")) == row["target_sha256"] and type(claim.get("remaining")) is int
+                and claim["remaining"] == 0 and isinstance(claim.get("source"), str) and claim["source"].strip()):
+            row.update(status="verified_zero", source=claim["source"])
+    return all(r.get("status") == "verified_zero" for r in rows)
+
+
+def save_service(project, task, result, previous=None, *, expected_binding):
+    """保存执行器已脱敏的结果，供 checkpoint finish 自动衔接。"""
     if not isinstance(task, str) or not common.TASK.fullmatch(task):
         return
+    if binding(project, task) != expected_binding:
+        result["passed"] = False
+        result["failures"].append("执行期间检查点发生变化，须按当前版本重新验收")
     keys = ("passed", "failures", "process", "ports_released", "ports_final", "data_writes",
             "data_cleanup", "setup", "cleanup", "verify_cmd", "cases", "http_suite",
-            "temporary_evidence", "verification_sources", "profile_applied")
+            "temporary_evidence", "verification_sources", "profile_applied", "cleanup_scope", "execution")
     compact = {k: result[k] for k in keys if k in result}
-    record = {"schema": 1, "task": task, "binding": binding(project, task), "result": compact}
+    previous = previous if previous is not None else load_service(project, task)
+    history = list((previous or {}).get("history", []))
+    if previous and "history" not in previous:
+        legacy = previous["result"]
+        history.append(common.safe_value(dict(
+            execution=dict(id="legacy", retry_note="升级前最后一轮；未记录独立编号和时间"),
+            **{k: legacy.get(k) for k in ("passed", "failures", "data_cleanup", "ports_released")},
+            process=legacy.get("process", {}), cleanup_scope=legacy.get("cleanup_scope", [])), protocol=True))
+    history.append(dict(
+        execution=compact.get("execution", {}), passed=compact.get("passed") is True,
+        failures=compact.get("failures", []), data_cleanup=compact.get("data_cleanup", "none"),
+        cleanup_scope=compact.get("cleanup_scope", []),
+        process={k: compact.get("process", {}).get(k) for k in ("started_at", "exited", "stop_method")},
+        ports_released=compact.get("ports_released", False)))
+    # 精确登记的临时文件在重验省略字段时也要保留，完成交付后才清理。
+    old_files = ((previous or {}).get("result", {}).get("temporary_evidence") or {}).get("files", {})
+    new_files = (compact.get("temporary_evidence") or {}).get("files", {})
+    if old_files or new_files:
+        compact["temporary_evidence"] = dict(task=task, files={**old_files, **new_files})
+    record = {"schema": 1, "task": task, "binding": expected_binding, "result": compact}
+    record["history"] = history
     path = service_location(project, task)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent)
@@ -77,6 +146,7 @@ def save_service(project, task, result):
         os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
+    return record
 
 
 def load_service(project, task):
@@ -88,7 +158,9 @@ def load_service(project, task):
     record = common.loads(common.read_regular(path, "INVALID_REPORT").decode("utf8"))
     if (not isinstance(record, dict) or record.get("schema") != 1 or record.get("task") != task
             or record.pop("checksum", None) != digest(record)
-            or not isinstance(record.get("result"), dict)):
+            or not isinstance(record.get("result"), dict)
+            or not isinstance(record.get("history", []), list)
+            or any(not isinstance(row, dict) for row in record.get("history", []))):
         common.bad("INVALID_REPORT", "服务验收缓存记录归属或摘要不匹配")
     return record
 
