@@ -1,4 +1,4 @@
-"""对比任务基线和磁盘内容，兼容内嵌清单与旧外置清单。"""
+"""对比任务基线和磁盘内容，校验与刷新内嵌清单。"""
 import hashlib
 import json
 import os
@@ -48,7 +48,7 @@ def changed(old, new):
     return sorted(path for path in old.keys() | new.keys() if old.get(path) != new.get(path))
 
 
-def manifest_meta(value, task, kind):
+def manifest_meta(value, kind):
     if not isinstance(value, dict) or not {"sha256", "count", "entries"} <= value.keys():
         bad("INVALID_MANIFEST_META", f"Missing {kind} manifest metadata")
     if not isinstance(value["sha256"], str) or not SHA.fullmatch(value["sha256"]):
@@ -60,7 +60,7 @@ def manifest_meta(value, task, kind):
     return value
 
 
-def verify_manifest_file(folder, meta, task, kind, parse=False, cache=None):
+def verify_manifest_file(meta, kind, parse=False):
     value = manifest(meta["entries"], kind)
     if len(value) != meta["count"] or hashlib.sha256(_canonical_bytes(value)).hexdigest() != meta["sha256"]:
         bad("MANIFEST_TAMPERED", f"{kind} 清单校验失败")
@@ -233,10 +233,6 @@ def git_status_snapshot(repo_root):
     return paths, untracked
 
 
-def git_status_paths(repo_root):
-    return git_status_snapshot(repo_root)[0]
-
-
 def project_relative_from_repo(repo_root, project, value):
     path = PurePosixPath(value)
     if path.is_absolute() or ".." in path.parts:
@@ -361,20 +357,13 @@ def inherit_l1(project, scan_root, current, handoff, head):
     return ordered_manifest(original)
 
 
-def dirty_git_files(project, scan_root):
-    repo_root = git_repo_root(project)
-    return sorted(filtered_git_paths(project, repo_root, scan_root, git_status_paths(repo_root)))
-
-
-def load_manifests(folder, data):
-    cache = {}
-    return tuple(verify_manifest_file(folder, data["manifest_meta"][kind], data["task_id"],
-                                      kind, parse=True, cache=cache)
+def load_manifests(data):
+    return tuple(verify_manifest_file(data["manifest_meta"][kind], kind, parse=True)
                  for kind in ("baseline", "current"))
 
 
 def refresh_current_manifest(project, folder, data):
-    baseline, previous = load_manifests(folder, data)
+    baseline, previous = load_manifests(data)
     scan_root = data["scan_root"]
     # 旧任务沿用采集基线时的范围，避免把未曾纳入的既有文件误报为新增。
     expanded = data.get("scan_version") == 2

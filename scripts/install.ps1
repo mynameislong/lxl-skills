@@ -1,8 +1,8 @@
 ﻿param(
   [string]$Source = (Split-Path -Parent $PSScriptRoot),
-  [string]$ClaudeDir,
-  [string]$CodexDir,
-  [string]$AntigravityDir,
+  [ValidatePattern('\S')][string]$ClaudeDir,
+  [ValidatePattern('\S')][string]$CodexDir,
+  [ValidatePattern('\S')][string]$AntigravityDir,
   [switch]$Sync,
   [switch]$Doctor,
   [switch]$Validate,
@@ -10,7 +10,8 @@
   [switch]$Uninstall,
   [switch]$PruneBackups,
   [int]$Keep = 5,
-  [switch]$VerboseBackups
+  [switch]$VerboseBackups,
+  [switch]$DevLink
 )
 
 $ErrorActionPreference = 'Stop'
@@ -45,6 +46,33 @@ function Assert-PlainDirectory([string]$Path) {
   }
 }
 
+function Resolve-SourceDirectory([string]$Path,
+    [System.Collections.Generic.HashSet[string]]$ActiveLinks = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)) {
+  # 仅归一化只读源码入口；安装目标、备份和包内路径继续使用普通目录检查。
+  $full = Get-AbsolutePath $Path
+  if ($full -eq [IO.Path]::GetPathRoot($full)) { return $full }
+  $parent = Resolve-SourceDirectory ([IO.Path]::GetDirectoryName($full)) $ActiveLinks
+  $candidate = Join-Path $parent ([IO.Path]::GetFileName($full))
+  $item = Get-ExistingItem $candidate
+  if (-not $item -or -not $item.PSIsContainer) { throw "源码目录不存在或不是目录：$candidate" }
+  if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $candidate }
+  $targets = @($item.Target)
+  if ($item.LinkType -notin @('Junction', 'SymbolicLink') -or $targets.Count -ne 1 -or
+      [string]::IsNullOrWhiteSpace([string]$targets[0])) {
+    throw "不支持的源码目录重解析点：$candidate"
+  }
+  if ($ActiveLinks.Count -ge 32 -or -not $ActiveLinks.Add($candidate)) {
+    throw "源码目录联接存在循环或链路过长：$candidate"
+  }
+  try {
+    $target = [string]$targets[0]
+    if (-not [IO.Path]::IsPathRooted($target)) { $target = Join-Path $parent $target }
+    Resolve-SourceDirectory $target $ActiveLinks
+  } finally {
+    [void]$ActiveLinks.Remove($candidate)
+  }
+}
+
 function Get-PackageFile([string]$Root, [string]$RelativePath) {
   $file = Join-Path $Root $RelativePath
   Assert-PlainDirectory (Split-Path -Parent $file)
@@ -61,7 +89,7 @@ function Get-BytesHash([byte[]]$Bytes) {
   finally { $sha.Dispose() }
 }
 
-$sourcePath = Get-AbsolutePath $Source
+$sourcePath = Resolve-SourceDirectory $Source
 Assert-PlainDirectory $sourcePath
 $package = @([IO.File]::ReadAllLines((Get-PackageFile $sourcePath 'scripts/package.txt'), $utf8) | Where-Object { $_ })
 if ('SKILL.md' -cnotin $package -or 'agents/openai.yaml' -cnotin $package -or 'scripts/package.txt' -cnotin $package) {
@@ -179,7 +207,7 @@ function Get-InstallState($Entry) {
     if ($link -and $item.LinkType -in @('Junction', 'SymbolicLink') -and
         (Resolve-MarkerSource $link $Entry.Root).Equals($sourcePath, $pathComparison)) {
       # Claude 需要专属调用设置，旧联接只在显式同步时备份并换成副本。
-      if ($Entry.Platform -eq 'claude') { return 'legacyLink' }
+      if ($Entry.Platform -ne 'codex' -or -not $DevLink) { return 'legacyLink' }
       return 'link'
     }
     return 'foreign'
@@ -201,18 +229,16 @@ function Get-InstallState($Entry) {
   return 'stale'
 }
 
-$customDirs = [bool]($ClaudeDir -or $CodexDir)
-if (-not $ClaudeDir) { $ClaudeDir = Join-Path $(if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }) 'skills' }
+$customDirs = [bool]($ClaudeDir -or $CodexDir -or $AntigravityDir)
 $agentsRoot = Join-Path $HOME '.agents/skills'
-if (-not $CodexDir) {
+if (-not $customDirs) {
+  $ClaudeDir = Join-Path $(if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $HOME '.claude' }) 'skills'
   $CodexDir = if ($env:CODEX_HOME) { Join-Path $env:CODEX_HOME 'skills' } else { $agentsRoot }
-}
-$defaultAntigravityDir = Join-Path $HOME '.gemini/config/skills'
-if (-not $AntigravityDir -and -not $customDirs -and (Test-Path -LiteralPath $defaultAntigravityDir -PathType Container)) {
-  $AntigravityDir = $defaultAntigravityDir
+  $defaultAntigravityDir = Join-Path $HOME '.gemini/config/skills'
+  if (Test-Path -LiteralPath $defaultAntigravityDir -PathType Container) { $AntigravityDir = $defaultAntigravityDir }
 }
 
-function New-InstallEntry([string]$Platform, [string]$Directory) {
+function New-InstallEntry([string]$Platform, [string]$Directory, [switch]$Retire) {
   $root = Get-AbsolutePath $Directory
   if ($root -eq [IO.Path]::GetPathRoot($root)) { throw "请选择具体技能目录：$Directory" }
   Assert-PlainDirectory $root
@@ -223,30 +249,52 @@ function New-InstallEntry([string]$Platform, [string]$Directory) {
       $sourcePath.Equals($maintenance, $pathComparison) -or $sourcePath.StartsWith($maintenance + '\', $pathComparison)) {
     throw "安装路径与技能源码重叠：$target"
   }
-  [pscustomobject]@{ Platform = $Platform; Root = $root; Path = $target; Maintenance = $maintenance; Action = ''; Lock = $null;
+  [pscustomobject]@{ Platform = $Platform; Root = $root; Path = $target; Maintenance = $maintenance; Retire = $Retire.IsPresent; Action = ''; Lock = $null;
     LockPath = ''; Run = ''; Stage = ''; Backup = ''; Published = $false; BackedUp = $false }
 }
 
-$entries = @(New-InstallEntry 'claude' $ClaudeDir; New-InstallEntry 'codex' $CodexDir)
-if ($AntigravityDir) { $entries += New-InstallEntry 'antigravity' $AntigravityDir }
+$entries = @(
+  if ($ClaudeDir) { New-InstallEntry 'claude' $ClaudeDir }
+  if ($CodexDir) { New-InstallEntry 'codex' $CodexDir }
+  if ($AntigravityDir) { New-InstallEntry 'antigravity' $AntigravityDir }
+)
+if ($CodexDir -and (-not $customDirs -or -not ($Doctor -or $Uninstall -or $PruneBackups))) {
+  # Codex 会同时发现这几个目录。默认同步只给选中的入口发布，其余同源安装只移入备份。
+  $selected = Get-AbsolutePath $CodexDir
+  $knownRoots = @($agentsRoot, (Join-Path $HOME '.codex/skills'))
+  if ($env:CODEX_HOME) {
+    $configured = Get-AbsolutePath (Join-Path $env:CODEX_HOME 'skills')
+    if ($configured -notin $knownRoots) { $knownRoots += $configured }
+  }
+  foreach ($alternate in $knownRoots) {
+    if ($selected -notin $knownRoots -or $alternate -eq $selected -or
+        -not (Get-ExistingItem (Join-Path $alternate $skillName))) { continue }
+    if ($customDirs) { throw "Codex 已有入口：$alternate\$skillName。请使用不带目录的 -Sync 合并，或先显式卸载旧入口。" }
+    $entries += New-InstallEntry 'codex' $alternate -Retire
+  }
+}
 for ($i = 0; $i -lt $entries.Count; $i++) {
   for ($j = $i + 1; $j -lt $entries.Count; $j++) {
     $a = $entries[$i]; $b = $entries[$j]
     if ($a.Root.Equals($b.Root, $pathComparison) -or $a.Root.StartsWith($b.Root + '\', $pathComparison) -or
         $b.Root.StartsWith($a.Root + '\', $pathComparison) -or $a.Root.Equals($b.Maintenance, $pathComparison) -or
-        $b.Root.Equals($a.Maintenance, $pathComparison)) {
+        $b.Root.Equals($a.Maintenance, $pathComparison) -or
+        $a.Root.StartsWith($b.Maintenance + '\', $pathComparison) -or
+        $b.Root.StartsWith($a.Maintenance + '\', $pathComparison)) {
       throw "请为不同客户端使用互相独立的目录：$($a.Platform) 与 $($b.Platform)。"
     }
   }
 }
 
 $stateLabels = @{ missing = '未安装'; link = '链接指向当前源'; copy = '副本校验通过'; stale = '副本待同步或有本地改动'; foreign = '已有内容，来源不匹配' }
-$stateLabels.legacyLink = '链接指向当前源，需用 -Sync 迁移为 Claude 副本'
+$stateLabels.legacyLink = '链接指向当前源，需用 -Sync 迁移为稳定副本'
+$stateLabels.extra = 'Codex 多余入口，请用不带目录的 -Sync 备份移出'
 if ($Doctor) {
   Write-Host "源码版本 $version"
   $healthy = $true
   foreach ($entry in $entries) {
     $state = Get-InstallState $entry
+    if ($entry.Retire -and $state -ne 'foreign') { $state = 'extra' }
     Write-Host "$($entry.Platform) | $($stateLabels[$state]) | $($entry.Path)"
     $diagnosticLock = Join-Path $entry.Maintenance 'install.lock'
     if (Get-ExistingItem $diagnosticLock) {
@@ -273,17 +321,7 @@ if ($Doctor) {
     }
     if ($state -notin @('copy', 'link')) { $healthy = $false }
   }
-  $codexEntry = $entries | Where-Object Platform -eq 'codex' | Select-Object -First 1
-  foreach ($directory in @($agentsRoot, (Join-Path $HOME '.codex/skills'))) {
-    $alternate = Get-AbsolutePath $directory
-    if ($codexEntry -and $alternate.Equals($codexEntry.Root, $pathComparison)) { continue }
-    $other = Join-Path $alternate $skillName
-    if (Get-ExistingItem $other) {
-      $state = Get-InstallState ([pscustomobject]@{ Platform = 'codex'; Root = $alternate; Path = $other })
-      Write-Host "Codex 其他路径 | $($stateLabels[$state]) | $other"
-    }
-  }
-  if (-not $healthy) { throw '存在缺失、过期或来源不匹配的安装。' }
+  if (-not $healthy) { throw '存在缺失、过期、多余或来源不匹配的安装。' }
   return
 }
 
@@ -351,15 +389,20 @@ if ($PruneBackups) {
 function Set-InstallActions {
   foreach ($entry in $entries) {
     $state = Get-InstallState $entry
+    if ($entry.Retire -and -not ($Sync -or $Uninstall)) {
+      throw "Codex 已有其他入口：$($entry.Path)。请用 -Sync -DryRun 预览，再用 -Sync 备份移出。"
+    }
+    $remove = $Uninstall -or $entry.Retire
     $entry.Action = switch ($state) {
       'foreign' { throw "已有内容不属于本安装器，操作停止：$($entry.Path)" }
       'legacyLink' {
-        if (-not $Sync) { throw 'Claude 旧联接请先用 -Sync -DryRun 预览，再用 -Sync 备份迁移。' }
+        if ($remove) { '卸载并备份'; break }
+        if (-not $Sync) { throw '旧联接请先用 -Sync -DryRun 预览，再用 -Sync 备份迁移。' }
         '迁移并备份'
       }
-      'missing' { if ($Uninstall) { '保留' } else { '安装' } }
+      'missing' { if ($remove) { '保留' } else { '安装' } }
       default {
-        if ($Uninstall) { '卸载并备份' }
+        if ($remove) { '卸载并备份' }
         elseif ($state -eq 'stale' -and $Sync) { '同步并备份' }
         elseif ($state -eq 'stale') { throw "检测到来源匹配的旧副本，请用 -Sync 更新：$($entry.Path)" }
         else { '保留' }
@@ -377,7 +420,7 @@ function Move-InstallEntry([string]$From, [string]$FromRoot, [string]$To, [strin
 }
 
 function New-StagedPayload($Entry) {
-  if ($Entry.Platform -eq 'codex' -and $Entry.Action -eq '安装') {
+  if ($DevLink -and $Entry.Platform -eq 'codex' -and $Entry.Action -eq '安装') {
     try { New-Item -ItemType Junction -Path $Entry.Stage -Target $sourcePath -ErrorAction Stop | Out-Null; return }
     catch { if (Get-ExistingItem $Entry.Stage) { throw } }
   }
@@ -399,7 +442,7 @@ foreach ($entry in $entries) { Write-Host "$($entry.Platform) | $($entry.Action)
 if ($DryRun -or -not ($entries | Where-Object Action -ne '保留')) { return }
 
 try {
-  # 先锁定并重新预检，再准备两个平台的内容。任意一端准备失败时原安装仍可使用。
+  # 先锁定并重新预检，再准备所选平台的内容。任意一端准备失败时原安装仍可使用。
   foreach ($entry in $entries) {
     Assert-PlainDirectory $entry.Maintenance
     [IO.Directory]::CreateDirectory($entry.Maintenance) | Out-Null
@@ -413,18 +456,18 @@ try {
     $entry.Backup = Join-Path $entry.Run 'previous'
     Assert-PlainDirectory $entry.Run
     [IO.Directory]::CreateDirectory($entry.Run) | Out-Null
-    if (-not $Uninstall) { New-StagedPayload $entry }
+    if ($entry.Action -ne '卸载并备份') { New-StagedPayload $entry }
   }
   foreach ($entry in ($entries | Where-Object Action -ne '保留')) {
     [IO.Directory]::CreateDirectory($entry.Root) | Out-Null
     if ($entry.Action -ne '安装') {
-      $allowed = if ($entry.Action -eq '迁移并备份') { @('legacyLink') } else { @('link', 'copy', 'stale') }
+      $allowed = if ($entry.Action -eq '迁移并备份') { @('legacyLink') } else { @('link', 'legacyLink', 'copy', 'stale') }
       if ((Get-InstallState $entry) -notin $allowed) { throw "安装在操作期间发生变化：$($entry.Path)" }
       Move-InstallEntry $entry.Path $entry.Root $entry.Backup $entry.Run
       $entry.BackedUp = $true
       Write-Host "已备份：$($entry.Backup)"
     }
-    if (-not $Uninstall) {
+    if ($entry.Action -ne '卸载并备份') {
       Move-InstallEntry $entry.Stage $entry.Run $entry.Path $entry.Root
       $entry.Published = $true
     }

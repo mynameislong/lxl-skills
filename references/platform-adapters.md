@@ -4,6 +4,7 @@
 
 ## 配置与环境
 
+- 服务启动用直接命令数组。`runtime` 默认 auto，直接 dotnet 自动识别；应用 EXE 须明确 `runtime:"dotnet"` 或 `"other"`，前者与 DLL 执行相同环境隔离。shell 包装的 dotnet 启动在预检拒绝；其他 shell 脚本须显式 other。不要靠套 PowerShell/cmd 绕过隔离，也不要猜 EXE 运行时。
 - **默认走目标服务 `appsettings.json`，除非用户明确指定走 `appsettings.Development.json`**。仅从已选定的配置文件提取必要配置；含 BOM 或 `//`、`/* */` 注释时，统一用 `python scripts/service_verify.py parse-config --file <路径>` 脱敏解析，禁止手写正则 `re.sub`。未获指定时禁止用环境变量或额外文件补齐覆盖，严禁输出明文凭据、连接串、Cookie 或 Token。
 - **ASP.NET Core 启动**默认不继承终端的 `ASPNETCORE_ENVIRONMENT` 和 `DOTNET_ENVIRONMENT`。未指定启动配置时，`dotnet run` 自动加 `--no-launch-profile`，直接运行 DLL 无需该参数。仅在用户明确指定时使用 `Development` 或以 `inherit_dotnet_env: true` 保留宿主环境和原启动行为。显式 `env` 优先，辅助命令及嵌套套件同步这两个变量的取值或缺省状态。
 - **核对实际目标**。未设置环境变量时，默认宿主仍可能加载 `appsettings.Production.json`。显式启动配置或应用自身也可能覆盖进程环境。发请求前核实启动记录、进程、监听和实际数据目标。缺配置、目标不明或生产环境时停止。
@@ -12,7 +13,9 @@
 
 ## Web API 与一键闭环验收
 
-1. **优先用 `scripts/service_verify.py run --input -`**（`template --mode l1|l2` 查看最小模板，支持 `--profile` 自动注入未过期画像）：内置端口预检 → 启服（重定向日志，防 Windows Git Bash 句柄挂起）→ **TCP 优先 + 15s 默认 HTTP 探活** → 执行 `setup_cmd`/内置 `cases`（统一 `expected.*`：`json_equals`/`lists`/`lengths`/`order`/`not_null`/`text_contains`/`text_not_contains`）/`http_suite`/`verify_cmd` → `finally` 跑 `cleanup_cmd` + 终止受管进程树（Windows Job Object / POSIX 进程组）→ 轮询核实端口释放。严禁拆成“独立启服 + 多轮 curl + 独立停服”或用 3s 短超时轮询慢 Swagger。
+技能调用 `service_verify.py run` 和 `http_suite.py` 必须加 `--strict-exit`；同时核对退出码 0、`ok=true`，服务 `result.passed=true`／套件 `result.result=passed`。退出 0 或只返回 ok 均不能单独视为业务通过。Windows 优先 `--input <UTF-8文件>`，管道编码约定见[检查点协议](templates.md)。
+
+1. **优先用 `scripts/service_verify.py run --strict-exit --input -`**（`template --mode l1|l2` 查看最小模板，支持 `--profile` 自动注入未过期画像）：内置端口预检 → 启服（重定向日志，防 Windows Git Bash 句柄挂起）→ **TCP 优先 + 15s 默认 HTTP 探活** → 执行 `setup_cmd`/内置 `cases`（统一 `expected.*`：`json_equals`/`lists`/`lengths`/`order`/`not_null`/`text_contains`/`text_not_contains`）/`http_suite`/`verify_cmd` → `finally` 跑 `cleanup_cmd` + 终止受管进程树（Windows Job Object / POSIX 进程组）→ 轮询核实端口释放。严禁拆成“独立启服 + 多轮 curl + 独立停服”或用 3s 短超时轮询慢 Swagger。
 2. 复用已有实例前须共同核实 PID、启动时间、工作目录、命令行与监听地址，缺一项或查询被拒则不得复用；目标端口已占用时先查归属，禁止覆盖 PID 或重复启服。
 3. 业务断言须核对真实返回字段与持久化结果（HTTP 200 与编译通过不等于业务通过）。L2 多接口报告通过 `service_verify.py` 的 `http_suite` 字段或直接调用 `scripts/http_suite.py` 生成，详见 [测试结果](test-report.md)。
 

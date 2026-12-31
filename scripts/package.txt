@@ -18,6 +18,7 @@ scripts/lxl_checkpoint/__init__.py
 scripts/lxl_checkpoint/common.py
 scripts/lxl_checkpoint/manifest.py
 scripts/lxl_checkpoint/flow.py
+scripts/lxl_checkpoint/interaction.py
 scripts/lxl_checkpoint/delivery.py
 scripts/lxl_checkpoint/evidence.py
 scripts/lxl_checkpoint/deadlines.py
@@ -30,4 +31,6 @@ scripts/lxl_checkpoint/process_tree.py
 scripts/service_verify.py
 scripts/package.txt
 references/questions.md
+references/release-validation.md
+scripts/release_check.py
 references/task-control.md

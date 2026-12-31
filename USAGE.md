@@ -66,7 +66,7 @@ python <skill>/scripts/service_verify.py parse-config --file <配置文件路径
 python <skill>/scripts/service_verify.py init-profile --root <项目绝对路径> [--host <启动项目相对路径.csproj>]
 python <skill>/scripts/service_verify.py template --mode l1|l2
 python <skill>/scripts/service_verify.py template --mode l2 --scenario write-read
-python <skill>/scripts/service_verify.py run --input - [--profile] [--strict-exit] [--diagnostics]
+python <skill>/scripts/service_verify.py run --strict-exit --input <input.json> [--profile] [--diagnostics]
 python <skill>/scripts/service_verify.py check-ports --ports 8080,8081
 ```
 
@@ -85,7 +85,7 @@ python <skill>/scripts/service_verify.py check-ports --ports 8080,8081
 多个 API 用例已获授权、目标已核实且配置文件可用时，从标准输入传入 UTF-8 JSON 批跑：
 
 ```text
-python <skill>/scripts/http_suite.py --root <项目绝对路径> --input - [--diagnostics]
+python <skill>/scripts/http_suite.py --root <项目绝对路径> --strict-exit --input <input.json> [--diagnostics]
 ```
 
 统一使用 `curl` 执行 HTTP 批测，报告标明实际传输与脱敏示例命令供复现。L1 与 L2 服务验收统一使用 `expected.*` 断言，拒绝旧式 `expect_status` 与 `assert_*` 字段；历史清理核销和中断恢复见[清理记录](references/test-report.md#清理记录)。
@@ -119,13 +119,19 @@ bash ./scripts/install.sh
 | 预览/清理历史备份 | `-PruneBackups -Keep 5 -DryRun` | `--prune-backups --keep 5 --dry-run` |
 | 卸载并备份 | `-Uninstall` | `--uninstall` |
 
-在诊断列出的各安装目录查看 `SKILL.md` 的 `metadata.version`，对照[更新记录](CHANGELOG.md)。Codex 默认 `~/.agents/skills`，设有 `CODEX_HOME` 时用其 `skills`，优先链接。Claude 默认 `~/.claude/skills`，设有 `CLAUDE_CONFIG_DIR` 时用其 `skills`，安装显式触发副本。PowerShell 支持 `-Source`、`-ClaudeDir`、`-CodexDir`，Bash 按 Claude、Codex 顺序传目录。Git Bash 转用 PowerShell。
+在诊断列出的各安装目录查看 `SKILL.md` 的 `metadata.version`，对照[更新记录](CHANGELOG.md)。各端默认安装经摘要校验的稳定副本；Codex 默认 `~/.agents/skills`，设有 `CODEX_HOME` 时用其 `skills`，Claude 默认 `~/.claude/skills`（可设 CLAUDE_CONFIG_DIR）。默认操作同时纳入已检测到的 Antigravity 目录。显式自定义目录时只操作所选目录。T3 使用当前 Provider 的技能入口。PowerShell 支持 `-Source`、`-ClaudeDir`、`-CodexDir`、`-AntigravityDir`，Bash 按 Claude、Codex 顺序传目录，Git Bash 转用 PowerShell。
 
-Git Bash 不传目录时由 PowerShell 自动识别已有的 Antigravity 技能目录。传入目录时可用空字符串占位，例如 `bash scripts/install.sh --doctor "" "./codex-skills"` 使用默认 Claude 目录和自定义 Codex 目录。
+Codex 只保留一个入口。默认 Doctor 检查 `~/.agents/skills`、`~/.codex/skills` 和已配置的 `$CODEX_HOME/skills`，发现多余入口时返回失败。先用不带目录的 `-Sync -DryRun` 预览，再执行 `-Sync`，Bash 对应 `--sync --dry-run` 和 `--sync`。同步只向主入口发布，将同源旧副本或指向当前源码的旧链接移到原目录同级备份。来源不明时停止。显式指定另一已知目录创建重复入口时会被拒绝。
 
-`.lxl-skills-install` 核对副本归属和指纹，遇未知目录先核实。更新或卸载的旧版位于同级 `skills.lxl-skills-backups/<批次>/previous`。恢复前核对路径、类型和入口空闲情况，链接只移动链接本身。其他入口单独诊断。安装后新开会话验证。
+Bash 只传第一个目录时仅操作 Claude。用空字符串跳过 Claude，例如 `bash scripts/install.sh --doctor "" "../codex-skills"` 仅检查指定的 Codex 目录。显式传入的目录不能全部为空。PowerShell 只传 `-AntigravityDir <路径>` 时仅操作 Antigravity。
 
-诊断显示源码版本。若 Claude 旧链接指向当前源码，先预览同步，再同步备份链接并安装含专属调用设置的副本。指向其他源码的链接及来源不明的目录保持原样。
+`.lxl-skills-install` 核对副本归属和指纹，遇未知目录先核实。更新或卸载的旧版位于同级 `skills.lxl-skills-backups/<批次>/previous`。恢复前核对路径、类型和入口空闲情况，链接只移动链接本身。自定义或未检测到的入口须显式指定目录诊断。安装后新开会话验证。
+
+诊断显示源码版本。旧链接指向当前源码时，先预览同步，再同步备份链接目录项并改为稳定副本（Claude 另含专属调用设置）；不会移动链接目标。指向其他源码的链接和来源不明目录拒绝覆盖。需要开发链接时，仅新装 Codex 可显式 `-DevLink`／`--dev-link`，诊断也带同一参数，开发源变化会即时生效；常规使用保持副本。
+
+3.1.0 新 L2 须记录 `state.confirmation` 和高风险独立执行凭证，旧 evidence_version≤2 状态保持兼容。输入优先 `--input <UTF-8文件>`；PowerShell 5.1 管道与字段示例见[检查点协议](references/templates.md)。轻重 HTTP 用例现共用必填字段和 JSON 请求头校验，规范调用必须用 `--strict-exit` 并查业务结果；旧 CLI 默认退出行为仍兼容。应用 EXE 和包装命令的运行时约定见[配置与环境](references/platform-adapters.md#配置与环境)。
+
+维护发布时按[四宿主行为验收](references/release-validation.md)记录同版本真实运行。`python scripts/release_check.py --template` 生成待验模板，`--input <记录文件>` 检查完整性及日志摘要；脚本回归和安装同步不能替代四端 UI/业务实跑。
 
 各版本变化见[更新记录](CHANGELOG.md)。独立 HTTP 验收通过并完成清理后执行 `finish-test`，详见[验收收尾](references/test-report.md#独立-http-验收)。
 

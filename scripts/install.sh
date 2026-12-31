@@ -9,6 +9,7 @@ action=install
 dry_run=0
 keep_backups=5
 verbose_backups=0
+dev_link=0
 directories=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -17,6 +18,7 @@ while [ "$#" -gt 0 ]; do
       action="${1#--}" ;;
     --dry-run) dry_run=1 ;;
     --verbose-backups) verbose_backups=1 ;;
+    --dev-link) dev_link=1 ;;
     --keep)
       shift
       [ "$#" -gt 0 ] || die '--keep 需要正整数参数。'
@@ -32,8 +34,14 @@ while [ "$#" -gt 0 ]; do
 done
 [ "${#directories[@]}" -le 2 ] || die '最多指定 Claude 和 Codex 两个技能目录。'
 
-claude_root="${directories[0]:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills}"
-codex_root="${directories[1]:-${CODEX_HOME:-$HOME/.agents}/skills}"
+claude_root="${directories[0]-}"
+codex_root="${directories[1]-}"
+if [ "${#directories[@]}" -eq 0 ]; then
+  claude_root="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills"
+  codex_root="${CODEX_HOME:-$HOME/.agents}/skills"
+else
+  [[ "$claude_root$codex_root" =~ [^[:space:]] ]] || die '请至少指定一个技能目录。'
+fi
 
 if command -v cygpath >/dev/null 2>&1; then
   # Git Bash 只转交参数，由 PowerShell 全程处理 Windows 目录联接、备份与回滚。
@@ -44,9 +52,11 @@ if command -v cygpath >/dev/null 2>&1; then
   esac
   if [ "$dry_run" -eq 1 ]; then args+=(-DryRun); fi
   if [ "$verbose_backups" -eq 1 ]; then args+=(-VerboseBackups); fi
+  if [ "$dev_link" -eq 1 ]; then args+=(-DevLink); fi
   # 无位置参数时由 PowerShell 自动识别平台；显式目录允许用空串占位。
   if [ "${#directories[@]}" -gt 0 ]; then
-    args+=(-ClaudeDir "$(cygpath -aw "$claude_root")" -CodexDir "$(cygpath -aw "$codex_root")")
+    if [ -n "$claude_root" ]; then args+=(-ClaudeDir "$(cygpath -aw "$claude_root")"); fi
+    if [ -n "$codex_root" ]; then args+=(-CodexDir "$(cygpath -aw "$codex_root")"); fi
   fi
   exec powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -aw "$source_dir/scripts/install.ps1")" "${args[@]}"
 fi
@@ -182,23 +192,76 @@ physical_path() {
   printf '%s/%s\n' "${parent%/}" "${path##*/}"
 }
 
-claude_root="$(physical_path "$claude_root")" || die "Claude 目录不可用：$claude_root"
-codex_root="$(physical_path "$codex_root")" || die "Codex 目录不可用：$codex_root"
-roots=("$claude_root" "$codex_root")
-platforms=(claude codex)
+candidates=()
+clients=()
+if [ -n "$claude_root" ]; then
+  claude_root="$(physical_path "$claude_root")" || die "Claude 目录不可用：$claude_root"
+  candidates+=("$claude_root")
+  clients+=(claude)
+fi
+if [ -n "$codex_root" ]; then
+  codex_root="$(physical_path "$codex_root")" || die "Codex 目录不可用：$codex_root"
+  candidates+=("$codex_root")
+  clients+=(codex)
+fi
+# 只有默认同步可以移出旧入口。显式安装不能在已知搜索目录再建一份。
+known_roots=("$HOME/.agents/skills" "$HOME/.codex/skills")
+if [ "${#directories[@]}" -eq 0 ]; then
+  if [ -d "$HOME/.gemini/config/skills" ]; then
+    candidates+=("$(physical_path "$HOME/.gemini/config/skills")")
+    clients+=(antigravity)
+  fi
+  for directory in "${known_roots[@]}"; do
+    alternate="$(physical_path "$directory")" || die "Codex 目录不可用：$directory"
+    candidates+=("$alternate")
+    clients+=(codex)
+  done
+elif [ -n "$codex_root" ] && [[ "$action" = install || "$action" = sync ]]; then
+  if [ -n "${CODEX_HOME:-}" ]; then known_roots+=("$CODEX_HOME/skills"); fi
+  selected_known=0
+  other_entry=''
+  for directory in "${known_roots[@]}"; do
+    alternate="$(physical_path "$directory")" || continue
+    if [ "$alternate" = "$codex_root" ] || [ "$alternate" -ef "$codex_root" ]; then
+      selected_known=1
+    elif exists "$alternate/$skill_name"; then
+      other_entry="$alternate/$skill_name"
+    fi
+  done
+  if [ "$selected_known" -eq 1 ] && [ -n "$other_entry" ]; then
+    die "Codex 已有入口：$other_entry。请使用不带目录的 --sync 合并，或先显式卸载旧入口。"
+  fi
+fi
+roots=()
+platforms=()
 targets=()
 maintenances=()
-for root in "${roots[@]}"; do
+for i in "${!candidates[@]}"; do
+  root="${candidates[i]}"
+  platform="${clients[i]}"
+  # 跨平台副本的调用设置及归属不同；只有同平台别名可以共用一把锁。
+  for j in "${!roots[@]}"; do
+    if [ "$root" = "${roots[j]}" ] || [ "$root" -ef "${roots[j]}" ]; then
+      [ "$platform" = "${platforms[j]}" ] || die "不同平台需要独立的技能目录：${platforms[j]} 与 $platform ($root)"
+      continue 2
+    fi
+  done
+  # 非主入口只处理已存在的安装，绝不向该目录发布。
+  if [ "$platform" = codex ] && [ "$root" != "$codex_root" ] && ! exists "$root/$skill_name"; then continue; fi
   [ "$root" != / ] && [[ "$root" != *$'\n'* ]] || die '请选择普通技能目录。'
   target="$root/$skill_name"
   maintenance="$root.lxl-skills-backups"
+  for j in "${!roots[@]}"; do
+    case "$root/" in "${roots[j]}/"*|"${maintenances[j]}/"*) die "技能目录及备份目录需要独立：$root 与 ${roots[j]}" ;; esac
+    case "${roots[j]}/" in "$root/"*|"$maintenance/"*) die "技能目录及备份目录需要独立：${roots[j]} 与 $root" ;; esac
+  done
   case "$root/" in "$source_dir/"*) die '技能目录处于源码目录内。' ;; esac
   case "$source_dir/" in "$target/"*|"$maintenance/"*) die '安装或备份目标包含源码目录。' ;; esac
+  roots+=("$root")
+  platforms+=("$platform")
   targets+=("$target")
   maintenances+=("$maintenance")
 done
-case "$claude_root/" in "$codex_root/"*|"$codex_root.lxl-skills-backups/"*) die '两个平台需要独立的技能目录。' ;; esac
-case "$codex_root/" in "$claude_root/"*|"$claude_root.lxl-skills-backups/"*) die '两个平台需要独立的技能目录。' ;; esac
 
 check_payload() {
   local root="$1" platform="$2" i relative expected actual
@@ -216,7 +279,7 @@ state_of() {
   if ! exists "$target"; then printf 'missing\n'; return; fi
   if [ -L "$target" ]; then
     if [ -d "$target" ] && [ "$(cd -- "$target" && pwd -P)" = "$source_dir" ]; then
-      if [ "$platform" = codex ]; then printf 'link\n'; else printf 'legacyLink\n'; fi
+      if [ "$platform" = codex ] && [ "$dev_link" -eq 1 ]; then printf 'link\n'; else printf 'legacyLink\n'; fi
     else printf 'foreign\n'; fi
     return
   fi
@@ -238,14 +301,17 @@ state_label() {
   case "$1" in
     missing) printf '未安装' ;; link) printf '链接指向当前源' ;; copy) printf '副本校验通过' ;;
     stale) printf '副本待同步或有本地改动' ;; foreign) printf '已有内容，来源不匹配' ;;
-    legacyLink) printf '链接指向当前源，需用 --sync 迁移为 Claude 副本' ;;
+    legacyLink) printf '链接指向当前源，需用 --sync 迁移为稳定副本' ;;
+    extra) printf 'Codex 多余入口，请用不带目录的 --sync 备份移出' ;;
   esac
 }
+retire_codex() { [ "${platforms[$1]}" = codex ] && [ "${roots[$1]}" != "$codex_root" ]; }
 if [ "$action" = doctor ]; then
   printf '源码版本 %s\n' "$version"
   unhealthy=0
-  for i in 0 1; do
+  for i in "${!roots[@]}"; do
     state="$(state_of "${targets[i]}" "${platforms[i]}")"
+    if retire_codex "$i" && [ "$state" != foreign ]; then state=extra; fi
     printf '%s | %s | %s\n' "${platforms[i]}" "$(state_label "$state")" "${targets[i]}"
     maintenance="${maintenances[i]}"
     if exists "$maintenance/install.lock"; then
@@ -277,25 +343,20 @@ if [ "$action" = doctor ]; then
     fi
     case "$state" in copy|link) ;; *) unhealthy=1 ;; esac
   done
-  for root in "$HOME/.agents/skills" "$HOME/.codex/skills"; do
-    alternate="$(physical_path "$root" || true)"
-    if [ -n "$alternate" ] && [ "$alternate" != "$codex_root" ] && exists "$alternate/$skill_name"; then
-      printf 'Codex 其他路径 | %s | %s\n' "$(state_label "$(state_of "$alternate/$skill_name" codex)")" "$alternate/$skill_name"
-    fi
-  done
   exit "$unhealthy"
 fi
 
 if [ "$action" = prune-backups ]; then
-  prune_locks=('' '')
+  prune_locks=()
+  for i in "${!roots[@]}"; do prune_locks[i]=''; done
   prune_cleanup() {
-    for i in 1 0; do
+    for ((i=${#roots[@]}-1; i>=0; i--)); do
       if [ -n "${prune_locks[i]}" ]; then rmdir -- "${prune_locks[i]}" 2>/dev/null || printf '未能清理安装锁：%s\n' "${prune_locks[i]}" >&2; fi
     done
   }
   trap prune_cleanup EXIT
   if [ "$dry_run" -eq 0 ]; then
-    for i in 0 1; do
+    for i in "${!roots[@]}"; do
       maintenance="${maintenances[i]}"
       [ -d "$maintenance" ] || continue
       [ ! -L "$maintenance" ] || die "备份目录不能是符号链接：$maintenance"
@@ -303,7 +364,7 @@ if [ "$action" = prune-backups ]; then
       prune_locks[i]="$maintenance/install.lock"
     done
   fi
-  for i in 0 1; do
+  for i in "${!roots[@]}"; do
     maintenance="${maintenances[i]}"
     if [ ! -d "$maintenance" ]; then
       printf '%s | 无备份目录 | %s\n' "${platforms[i]}" "$maintenance"
@@ -351,12 +412,19 @@ fi
 
 actions=()
 plan() {
-  for i in 0 1; do
+  local operation
+  for i in "${!roots[@]}"; do
     state="$(state_of "${targets[i]}" "${platforms[i]}")"
-    case "$state:$action" in
+    operation="$action"
+    if retire_codex "$i"; then
+      [ "$action" != install ] || die "Codex 已有其他入口：${targets[i]}。请用 --sync --dry-run 预览，再用 --sync 备份移出。"
+      operation=uninstall
+    fi
+    case "$state:$operation" in
       foreign:*) die "已有内容不属于本安装器，操作停止：${targets[i]}" ;;
       legacyLink:sync) actions[i]=迁移并备份 ;;
-      legacyLink:*) die 'Claude 旧链接请先用 --sync --dry-run 预览，再用 --sync 备份迁移。' ;;
+      legacyLink:uninstall) actions[i]=卸载并备份 ;;
+      legacyLink:*) die '旧链接请先用 --sync --dry-run 预览，再用 --sync 备份迁移。' ;;
       missing:uninstall) actions[i]=保留 ;;
       missing:*) actions[i]=安装 ;;
       *:uninstall) actions[i]=卸载并备份 ;;
@@ -367,10 +435,13 @@ plan() {
   done
 }
 plan
-for i in 0 1; do printf '%s | %s | %s\n' "${platforms[i]}" "${actions[i]}" "${targets[i]}"; done
-if [ "$dry_run" -eq 1 ] || { [ "${actions[0]}" = 保留 ] && [ "${actions[1]}" = 保留 ]; }; then exit 0; fi
+for i in "${!roots[@]}"; do printf '%s | %s | %s\n' "${platforms[i]}" "${actions[i]}" "${targets[i]}"; done
+has_changes=0
+for i in "${!roots[@]}"; do [ "${actions[i]}" = 保留 ] || has_changes=1; done
+if [ "$dry_run" -eq 1 ] || [ "$has_changes" -eq 0 ]; then exit 0; fi
 
-locks=('' '') runs=('' '') published=(0 0) backed_up=(0 0)
+locks=() runs=() published=() backed_up=()
+for i in "${!roots[@]}"; do locks[i]=''; runs[i]=''; published[i]=0; backed_up[i]=0; done
 mv_flags=(-n)
 if mv --version >/dev/null 2>&1; then mv_flags+=(-T); fi
 move_install_dir() {
@@ -386,13 +457,13 @@ finish() {
   local result=$? i
   trap - EXIT
   if [ "$result" -ne 0 ]; then
-    for i in 1 0; do
+    for ((i=${#roots[@]}-1; i>=0; i--)); do
       if [ "${published[i]}" -eq 1 ]; then move_install_dir "${targets[i]}" "${runs[i]}/new" || printf '无法回退新安装：%s\n' "${targets[i]}" >&2; fi
       if [ "${backed_up[i]}" -eq 1 ]; then move_install_dir "${runs[i]}/previous" "${targets[i]}" || printf '请从备份恢复：%s\n' "${runs[i]}/previous" >&2; fi
       if [ -n "${runs[i]}" ] && exists "${runs[i]}/new"; then printf '保留已生成的临时内容：%s\n' "${runs[i]}/new" >&2; fi
     done
   fi
-  for i in 1 0; do
+  for ((i=${#roots[@]}-1; i>=0; i--)); do
     if [ -n "${runs[i]}" ]; then rmdir -- "${runs[i]}" 2>/dev/null || true; fi
     if [ -n "${locks[i]}" ]; then rmdir -- "${locks[i]}" || printf '未能清理安装锁：%s\n' "${locks[i]}" >&2; fi
   done
@@ -403,7 +474,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # 组装并核对两端副本后再替换。每个技能目录有自己的锁，备份放在搜索范围之外。
-for i in 0 1; do
+for i in "${!roots[@]}"; do
   maintenance="${maintenances[i]}"
   [ ! -L "$maintenance" ] || die "备份目录不能是符号链接：$maintenance"
   mkdir -p -- "$maintenance"
@@ -411,13 +482,13 @@ for i in 0 1; do
   locks[i]="$maintenance/install.lock"
 done
 plan
-for i in 0 1; do
+for i in "${!roots[@]}"; do
   [ "${actions[i]}" != 保留 ] || continue
   runs[i]="$(mktemp -d "${maintenances[i]}/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")"
-  [ "$action" != uninstall ] || continue
+  [ "${actions[i]}" != 卸载并备份 ] || continue
   stage="${runs[i]}/new"
   platform="${platforms[i]}"
-  if [ "$platform" = codex ] && [ "${actions[i]}" = 安装 ]; then
+  if [ "$dev_link" -eq 1 ] && [ "$platform" = codex ] && [ "${actions[i]}" = 安装 ]; then
     if ln -s -- "$source_dir" "$stage" 2>/dev/null && [ -L "$stage" ]; then continue; fi
     ! exists "$stage" || die "创建链接失败并留下目录：$stage"
   fi
@@ -432,20 +503,20 @@ for i in 0 1; do
     "$source_dir" "$skill_name" "$platform" "$package_hash" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$stage/.lxl-skills-install"
 done
 
-for i in 0 1; do
+for i in "${!roots[@]}"; do
   [ "${actions[i]}" != 保留 ] || continue
   target="${targets[i]}"
   mkdir -p -- "${roots[i]}"
   if [ "${actions[i]}" != 安装 ]; then
     case "${actions[i]}:$(state_of "$target" "${platforms[i]}")" in
-      迁移并备份:legacyLink|卸载并备份:link|卸载并备份:copy|卸载并备份:stale|同步并备份:stale) ;;
+      迁移并备份:legacyLink|卸载并备份:legacyLink|卸载并备份:link|卸载并备份:copy|卸载并备份:stale|同步并备份:stale) ;;
       *) die "安装在操作期间发生变化：$target" ;;
     esac
     move_install_dir "$target" "${runs[i]}/previous" || die "无法备份：$target"
     backed_up[i]=1
     printf '已备份：%s\n' "${runs[i]}/previous"
   fi
-  if [ "$action" != uninstall ]; then
+  if [ "${actions[i]}" != 卸载并备份 ]; then
     move_install_dir "${runs[i]}/new" "$target" || die "无法放置新安装：$target"
     published[i]=1
   fi

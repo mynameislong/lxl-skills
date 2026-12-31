@@ -74,12 +74,54 @@ def workflow_sample(root, port, case, samples):
     return dict(normal=normal, invalid_plan=sample(samples, reject))
 
 
+def contract_sample(root, samples):
+    """按需测既有合法脱敏与真实 CLI 错误恢复；新凭据类型由回归测试验证。"""
+    import subprocess
+    from lxl_checkpoint import common, configuration, verification
+
+    config = dict(Urls="http://127.0.0.1:8080", Password="benchmark-fake-pass",
+                  features={f"feature{i}": "enabled" for i in range(50)})
+    path = root / "contracts.json"
+    path.write_text(json.dumps(config), encoding="utf8")
+    text = json.dumps(config)
+    def parse():
+        for _ in range(100):
+            masked = configuration.mask_value(configuration.read_jsonc(path))
+            if masked["Password"] != "***" or masked["Urls"] != config["Urls"]:
+                raise RuntimeError("配置脱敏结果不符")
+    def redact():
+        for _ in range(100):
+            masked = common.redact_text(text)
+            if config["Password"] in masked or "feature49" not in masked:
+                raise RuntimeError("文本脱敏结果不符")
+    expected = dict(status=200, text_contains=["ok"], not_null=["data.id"], json_equals={"ok": True})
+    def valid():
+        for _ in range(100):
+            verification.validate_expected(expected, case_id="c1")
+    suite = dict(base_url="http://127.0.0.1:1", config_source="appsettings.json",
+                 report=".lxl-skills/deliveries/contracts.md", cases=[dict(
+                     id="c1", acceptance_id="AC1", name="invalid", mode="read_only", method="GET", path="/items",
+                     expected={"status": 200, "text_contains": "ok"})])
+    invalid_path = root / "invalid-contract.json"
+    invalid_path.write_text(json.dumps({"suite": suite}), encoding="utf8")
+    def reject():
+        run = subprocess.run([sys.executable, "-B", str(Path(http.__file__)), "--root", str(root),
+                              "--input", str(invalid_path)], capture_output=True, check=False)
+        result = json.loads(run.stdout)
+        if run.returncode != 2 or result.get("ok") is not False or result.get("error", {}).get("code") != "INVALID_CASE":
+            raise RuntimeError("无效断言未按原错误码拒绝")
+    return dict(operations_per_sample=100, parse_config=sample(samples, parse),
+                redact_json=sample(samples, redact), valid_expected=sample(samples, valid),
+                invalid_cli=sample(samples, reject))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--samples", type=int, default=20)
     parser.add_argument("--gate", action="store_true")
     parser.add_argument("--baseline", help="同环境基准 JSON；逐项比较耗时与 Python 峰值，退化超限时失败")
     parser.add_argument("--workflow", action="store_true", help="另测完整服务验收与错误计划拦截")
+    parser.add_argument("--contracts", action="store_true", help="另测配置脱敏、合法断言与真实 CLI 错误拒绝")
     n = (args := parser.parse_args()).samples
     if n < 1 or ((args.gate or args.baseline) and n < 20):
         parser.error("门槛模式至少采样 20 次")
@@ -87,8 +129,9 @@ def main():
     if args.baseline and (not isinstance(baseline, dict)
             or not {"chain", "ports", "curl", "python_peak_bytes"}.issubset(baseline)
             or baseline.get("samples", 0) < 20 or baseline.get("python") != sys.version.split()[0]
-            or baseline.get("python_executable") != sys.executable or args.workflow != ("workflow" in baseline)):
-        parser.error("对照须为同一 Python、相同 workflow 模式及至少 20 次采样的完整基准")
+            or baseline.get("python_executable") != sys.executable or args.workflow != ("workflow" in baseline)
+            or args.contracts != ("contracts" in baseline)):
+        parser.error("对照须为同一 Python、相同 workflow/contracts 模式及至少 20 次采样的完整基准")
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp).resolve()
         (root / "appsettings.json").write_text("{}")
@@ -156,6 +199,8 @@ def main():
             raise RuntimeError("回环服务未完整回收")
         if args.workflow:
             result["workflow"] = workflow_sample(root, ports[0], case, n)
+        if args.contracts:
+            result["contracts"] = contract_sample(root, n)
         failures = regressions(result, baseline) if baseline is not None else []
         result["regressions"] = failures
         print(json.dumps(result))

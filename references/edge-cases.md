@@ -5,7 +5,7 @@
 ## 中途重新授权
 
 1. 实施、审查、测试准备、测试复审或验收中发现范围/需求实质变化，先停止相关操作。用 `checkpoint.py transition` 提交当前 `expected_generation`、`next_status=awaiting_confirmation` 及当前阶段 `evidence`（`result=needs_confirmation`，摘要说明原因）；已改文件须仍在原授权范围内。
-2. `pending_renewal=true` 期间等待用户确认，保持文件不变。确认后用 `transition` 转 `requirement_reviewing`（`result=confirmed`），并在 `changes` 同时提交递增一版的 `requirement_revision`、完整 `authorization_text` 和覆盖已改文件的新 `authorization_scope`，重新说明验证副作用。
+2. `pending_renewal=true` 期间等待用户确认，保持文件不变。确认后用 `transition` 转 `requirement_reviewing`（`result=confirmed`），并在 `changes` 同时提交递增一版的 `requirement_revision`、完整 `authorization_text`、覆盖已改文件的新 `authorization_scope` 和新 `confirmation`，重新说明验证副作用与 DDL 选择。
 3. 保留原基线与授权历史；复审通过后回到 `implementing`，重新判定测试变更、复审差异并全量重验。旧版 HTTP 报告自动留存为 `<taskId>.r<旧版本>.md`。
 
 ## 基线未跟踪文件删除校正（`ack-baseline-deletion`）
@@ -14,10 +14,10 @@
 
 ## 独立角色等待与降级
 
-- 派发独立 Reviewer / Verifier 后，可并行准备独立的环境信息与用例，准备完成后直接结束本轮，被动等待宿主完成通知。严禁使用 `sleep`、循环查角色列表轮询、新建角色催促或查找临时报告替代完成。
+- 派发独立 Reviewer / Verifier 前先核对当次宿主协议；可继续准备不依赖结果的工作。原生 spawn→wait 按工具等待，T3 delegate 按返回的 next 等待或交回；不得一律结束回合，也不得把 accepted/running 当完成。禁止 sleep、循环查列表、新建角色催促或猜测临时报告。
 - 宿主支持等待上限时，到期只核实一次；宿主丢失通知且用户要求进度时，只核实一次，仍无进展则记录缺口并暂停。
 - 复审/复验遵守宿主协议：支持复用时联系原角色，要求新任务时附已有发现、修复差异和待核实项。
-- 独立角色不可用时，仅经用户针对当前阶段明确同意后，方可按 `review_mode=role_isolated` 并在 `evidence.approval` 记录用户授权与原因降级。
+- 独立角色不可用时记录 blocked；只有用户对当前阶段明确同意，才可用 `review_mode=role_isolated`，在 `evidence.approval` 写授权与原因，并给出 `approval_record:{source,stage,requirement_revision}`，不得沿用其他阶段授权。独立执行凭证格式见 [状态协议](templates.md)。
 
 ## 暂停恢复、风险升级与兼容说明
 

@@ -1,5 +1,6 @@
 """核实资源释放，签发并保留可核对归属的交付报告。"""
 import hashlib
+import json
 import os
 import socket
 import time
@@ -9,8 +10,8 @@ from . import evidence, verification
 from .common import bad, link, read_regular, redact_text, remove_empty, report_guard
 from .flow import allowed_side_effects, nonempty
 
-REPORT_VERSION = "3.0.1"
-REPORT_VERSIONS = ("2.8.2", "3.0.0", REPORT_VERSION)
+REPORT_VERSION = "3.1.0"
+REPORT_VERSIONS = ("2.8.2", "3.0.0", "3.0.1", REPORT_VERSION)
 
 
 def reconcile(request, goal=None, scope=None):
@@ -22,7 +23,8 @@ def reconcile(request, goal=None, scope=None):
         if not isinstance(checks, list) or not checks or any(
                 not isinstance(row, dict) or row.get("passed") is not True
                 or not isinstance(row.get("actual"), str) or not row["actual"].strip() for row in checks):
-            bad("COVERAGE_MISSING", "缺少已通过的业务检查及实际结果")
+            bad("COVERAGE_MISSING", "business_checks 缺少已通过的业务检查及实际结果；"
+                "每项须有 acceptance_id、expected、actual、source、passed:true，复用已有实测证据")
     if "service_verify" not in request:
         if goal == "probe":
             bad("COVERAGE_MISSING", "纯启服任务缺少服务执行结果")
@@ -144,7 +146,9 @@ def coverage(data, request, latest):
         covered.add(row["acceptance_id"])
     missing = set(data["acceptance_ids"]) - covered
     if missing:
-        bad("COVERAGE_MISSING", f"缺少通过证据的验收项 {sorted(missing)}")
+        bad("COVERAGE_MISSING", f"缺少通过证据的验收项 {sorted(missing)}；"
+            "HTTP 用例用 acceptance_id 对应，非 HTTP 项（含清理）提交 business_checks："
+            "acceptance_id、expected、actual、source、passed:true；仅补交已有实测证据时无需重跑服务")
     return rows
 
 
@@ -196,17 +200,12 @@ def _render_service_cases(cases):
         return ""
     lines = ["## 测试结果", "", f"- 通过：{len(cases)}，失败：0（来源：`service_verify` 顶层 cases）", ""]
     for row in cases:
-        elapsed = f"，耗时 {row['elapsed_ms']} ms" if row.get("elapsed_ms") is not None else ""
-        acc = row.get("acceptance_id") or ""
-        cid = row.get("id") or ""
-        method = row.get("method") or ""
-        url = redact_text(str(row.get("url") or ""))
-        status = row.get("status") if row.get("status") is not None else "-"
-        lines.append(f"- `{acc}` · `{cid}` · {method} `{url}` · HTTP `{status}`{elapsed} · 通过")
-        raw_preview = row.get("body_preview")
-        if isinstance(raw_preview, str) and raw_preview.strip():
-            preview = redact_text(raw_preview)[:240].replace("\r", " ").replace("\n", " ").replace("`", "'")
-            lines.append(f"  - 响应预览：`{preview}`")
+        preview = row.get("body_preview")
+        legacy_response = redact_text(preview).replace("`", "'") if isinstance(preview, str) else ""
+        verification.render_case_details(lines, dict(row, case_id=row.get("case_id", row.get("id", "")),
+            name=row.get("name", ""), result="passed" if row.get("passed") else "failed",
+            command=row.get("command", f"{row.get('method', '')} {redact_text(str(row.get('url', '')))}"),
+            response=row.get("response", legacy_response)))
     return "\n".join(lines)
 
 
@@ -290,6 +289,12 @@ def _deliver_locked(project, data, request):
             bad("INVALID_REPORT", "缺少综合报告（请传非空 report 字符串，或对已生成的 http_suite.py 报告传 report_sha256）")
         rows = [f"- {r['from'] or '授权'} · {r.get('review_mode') or ''} {r['summary']}" for r in data["stage_evidence"]]
         rows.extend(mandatory_rows)
+        confirmations = [(data["requirement_revision"], data.get("confirmation"))]
+        confirmations.extend((row["requirement_revision"] - 1, row.get("prior_authorization", {}).get("confirmation"))
+                             for row in data["stage_evidence"] if row.get("prior_authorization"))
+        for revision, confirmation in confirmations:
+            if confirmation:
+                rows.append(f"- 需求版本 {revision} 决定与授权：" + json.dumps(confirmation, ensure_ascii=False))
         if service_record:
             rows.append("\n### 服务执行历史\n")
             for index, run in enumerate(service_record.get("history", []), 1):
@@ -307,6 +312,10 @@ def _deliver_locked(project, data, request):
         for row in data["stage_evidence"]:
             if row.get("executor"):
                 rows.append(f"- {row['from']} · {row['executor']} · {row['source']}")
+            if row.get("execution"):
+                rows.append("  - 独立执行凭证：" + json.dumps(row["execution"], ensure_ascii=False))
+            if row.get("approval_record"):
+                rows.append("  - 本阶段降级授权：" + json.dumps(row["approval_record"], ensure_ascii=False))
             if row.get("build"):
                 build = row["build"]
                 rows.append("- 构建 · " + (build.get("not_applicable") or f"{build['command']} · 退出码 0 · 0 错误"))

@@ -27,10 +27,10 @@
 ## 4. 按实际影响验收
 
 - 文档核对内容与差异，方法运行相关测试，接口验证真实请求与业务结果。覆盖正常路径、受影响的边界和异常分支，普通接口可参考 3～5 例。适用的必验项全部通过才交付。
-- 需要启服时调用 `python <skill>/scripts/service_verify.py run --input -`（可加 `--profile` 从未过期画像自动注入启服与配置参数、`--strict-exit` 让验收失败返回退出码 `1`；`template --mode l1` 查看模板；Windows 无 `python` 3.11+ 时改用 `py -3.11`），内置统一脱敏 + TCP 优先 + 15s HTTP 探活 + 统一 `expected.*` 断言（`status`/`json_equals`/`text_contains`/`text_not_contains`/`lists`/`lengths`/`order`/`not_null`/`empty_body`）+ `finally` 清理/强杀进程树/核实端口释放：
+- 需要启服时调用 `python <skill>/scripts/service_verify.py run --strict-exit --input -`（可加 `--profile` 从未过期画像自动注入启服与配置参数、`--strict-exit` 让验收失败返回退出码 `1`；`template --mode l1` 查看模板；Windows 无 `python` 3.11+ 时改用 `py -3.11`），内置统一脱敏 + TCP 优先 + 15s HTTP 探活 + 统一 `expected.*` 断言（`status`/`json_equals`/`text_contains`/`text_not_contains`/`lists`/`lengths`/`order`/`not_null`/`empty_body`）+ `finally` 清理/强杀进程树/核实端口释放：
 
 ```json
-{"cmd":["<启动命令>","<入口参数>"],"cwd":"<项目启动目录绝对路径>","ports":[8080],"ready":{"tcp_port":8080,"http_url":"http://127.0.0.1:8080/api/items","http_method":"POST","mode":"read_only","http_body":{"pageIndex":1,"pageSize":1},"http_timeout":15},"cases":[{"id":"asc","mode":"read_only","method":"POST","path":"/api/items","body":{"pageIndex":1,"pageSize":10,"sortOrder":1},"expected":{"status":200,"json_equals":{"page.pageIndex":1},"lengths":{"data":{"min":1}},"order":{"list":"data","field":"code","expected":["A","B"]}}}]}
+{"cmd":["<启动命令>","<入口参数>"],"cwd":"<项目启动目录绝对路径>","ports":[8080],"ready":{"tcp_port":8080,"http_url":"http://127.0.0.1:8080/api/items","http_method":"POST","mode":"read_only","http_body":{"pageIndex":1,"pageSize":1},"http_timeout":15},"cases":[{"id":"asc","acceptance_id":"AC-01","name":"升序查询","mode":"read_only","method":"POST","path":"/api/items","headers":{"Content-Type":"application/json"},"body":{"pageIndex":1,"pageSize":10,"sortOrder":1},"expected":{"status":200,"json_equals":{"page.pageIndex":1},"lengths":{"data":{"min":1}},"order":{"list":"data","field":"code","expected":["A","B"]}}}]}
 ```
 
 ## 5. 会话交付与画像沉淀

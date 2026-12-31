@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,49 @@ HTTP_SCRIPT = Path(__file__).with_name("http_suite.py")
 SERVICE_SCRIPT = Path(__file__).with_name("service_verify.py")
 
 
-def checkpoint(root, operation, task=None, payload=None, expect_ok=True, extra=None):
+def fixture_confirmation(scope=None):
+    ddl = dict(mode="none")
+    if "ddl" in (scope or {}).get("side_effects", []):
+        ddl = dict(mode="execute", source="fixture-user#ddl", target=dict(server="fixture", database="fixture"))
+    return dict(plan_source="fixture-user#plan", decisions=[], ddl=ddl)
+
+
+def fixture_request(root, payload, task=None):
+    """迁移原有成功场景夹具；新授权门禁测试必须用 fixtures=False 绕过。"""
+    payload = json.loads(json.dumps(payload or {}))
+    state = payload.get("state")
+    if isinstance(state, dict) and state.get("route") == "L2":
+        state.setdefault("confirmation", fixture_confirmation(state.get("authorization_scope")))
+    changes = payload.get("changes", {})
+    if "authorization_text" in changes and "authorization_scope" in changes:
+        changes.setdefault("confirmation", fixture_confirmation(changes["authorization_scope"]))
+        changes["confirmation"]["plan_source"] += "-r" + str(changes.get("requirement_revision", 1))
+    evidence = payload.get("evidence", {})
+    if not isinstance(evidence, dict):
+        return payload
+    rows = [evidence] if "completed_stage" in evidence else list(evidence.values())
+    needs_execution = any(isinstance(row, dict) and row.get("review_mode") == "independent"
+                          and all(row.get(k) for k in ("executor", "source")) for row in rows)
+    if needs_execution and task and (Path(root) / ".lxl-skills/state" / (task + ".md")).exists():
+        import checkpoint as cp
+        from lxl_checkpoint import manifest
+        path = Path(root) / ".lxl-skills/state" / (task + ".md")
+        data = cp.parse_state_bytes(path.read_bytes(), task, Path(root))[0][0]
+        _, _, current, _ = manifest.refresh_current_manifest(Path(root), Path(root) / ".lxl-skills", data)
+        digest = manifest.inline_manifest(current)["sha256"]
+        evidence = payload.get("evidence", {})
+        rows = [evidence] if "completed_stage" in evidence else evidence.values()
+        for row in rows:
+            if isinstance(row, dict) and row.get("review_mode") == "independent" and all(row.get(k) for k in ("executor", "source")):
+                row.setdefault("execution", dict(agent_id=row["executor"], task_id="fixture-" + row["executor"],
+                    status="completed", result="passed", summary="synthetic fixture result",
+                    requirement_revision=data["requirement_revision"], manifest_sha256=digest))
+    return payload
+
+
+def checkpoint(root, operation, task=None, payload=None, expect_ok=True, extra=None, *, fixtures=True):
+    if fixtures:
+        payload = fixture_request(root, payload, task)
     command = [sys.executable, "-B", str(SCRIPT), operation, "--root", str(root)]
     if task:
         command.extend(["--task-id", task])
@@ -349,6 +392,12 @@ def test_confirmed_baseline_deletion_repair():
         assert after["changed_since_checkpoint"] == ["tracked.cs"]
         assert after["acknowledged_since_checkpoint"] == ["docs/unused.docx"]
         assert after["authorization_violations"] == []
+        assert after["current_manifest_sha256"] == before["current_manifest_sha256"]
+        write(project / "tracked.cs", "baseline\n")
+        acknowledged = checkpoint(project, "check", "ack-delete", payload={})["result"]
+        assert acknowledged["manifest_matches_checkpoint"]
+        assert acknowledged["current_manifest_sha256"] != acknowledged["manifest_sha256"]
+        write(project / "tracked.cs", "changed\n")
         state_text = (project / ".lxl-skills" / "state" / "ack-delete.md").read_text(
             encoding="utf-8")
         assert '"baseline_acknowledgements"' in state_text
@@ -988,6 +1037,111 @@ def test_shadow_detection_compatibility():
         assert path.read_bytes() == before
 
 
+def test_install_source_aliases_preserve_guards():
+    """源码联接可安装和维护，写入目标及包内路径仍拒绝联接。"""
+    if os.name != "nt":
+        print("SKIP Windows 源码联接安装测试：当前宿主不是 Windows")
+        return
+    import shutil
+
+    original = SCRIPT.resolve().parents[1]
+    package = (original / "scripts/package.txt").read_text(encoding="utf-8").splitlines()
+    with tempfile.TemporaryDirectory() as temp:
+        project = Path(temp).resolve()
+        links = []
+
+        def copy_source(destination, omit_references=False):
+            for relative in package + ["scripts/install.ps1"]:
+                if omit_references and relative.startswith("references/"):
+                    continue
+                target = destination / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(original / relative, target)
+
+        def junction(path, target):
+            quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+            result = subprocess.run(["powershell.exe", "-NoProfile", "-Command",
+                "$ErrorActionPreference='Stop'\nNew-Item -ItemType Junction -Path "
+                + quote(path) + " -Target " + quote(target) + " | Out-Null"],
+                capture_output=True, timeout=30)
+            assert result.returncode == 0, result.stderr
+            links.append(path)
+
+        def run(installer, *arguments, success=True, message=""):
+            result = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-File", str(installer), *map(str, arguments)], capture_output=True, timeout=60)
+            output = (result.stdout + result.stderr).decode("utf-8", errors="replace")
+            assert (result.returncode == 0) is success, output
+            assert message in output, output
+            return output
+
+        try:
+            source = project / "real" / "lxl-skills"
+            copy_source(source)
+            alias = project / "source-alias"
+            parent_alias = project / "parent-alias"
+            chain = project / "chain-alias"
+            junction(alias, source)
+            junction(parent_alias, source.parent)
+            junction(chain, alias)
+            installer = alias / "scripts/install.ps1"
+            run(installer, "-Validate", message="源文件校验通过")
+            run(source / "scripts/install.ps1", "-Source", alias, "-Validate")
+            run(parent_alias / "lxl-skills/scripts/install.ps1", "-Validate")
+            run(chain / "scripts/install.ps1", "-Validate")
+            print("PASS source aliases: direct, explicit, ancestor, chain")
+
+            claude, codex = project / "claude-skills", project / "codex-skills"
+            options = ["-ClaudeDir", claude, "-CodexDir", codex]
+            run(installer, *options)
+            marker = dict(line.split("=", 1) for line in
+                (claude / "lxl-skills/.lxl-skills-install").read_text(encoding="utf-8").splitlines())
+            assert Path(marker["source"]) == source
+            assert (codex / "lxl-skills").resolve() != source
+            assert (codex / "lxl-skills/.lxl-skills-install").is_file()
+            run(installer, *options, "-Doctor")
+            write(claude / "lxl-skills/references/intake.md", "drifted")
+            run(installer, *options, "-Sync")
+            run(installer, *options, "-Doctor")
+            backups = list(project.glob("claude-skills.lxl-skills-backups/*/previous/references/intake.md"))
+            assert len(backups) == 1 and backups[0].read_text(encoding="utf-8") == "drifted"
+            run(installer, *options, "-PruneBackups", "-Keep", "1", "-DryRun")
+            print("PASS alias install/doctor/sync/prune: canonical marker, backup preserved")
+
+            protected = project / "protected"
+            write(protected / "sentinel.txt", "must survive")
+            before = {p.relative_to(protected): p.read_bytes() for p in protected.rglob("*") if p.is_file()}
+            target_alias = project / "target-alias"
+            junction(target_alias, protected)
+            guard_codex = project / "guard-codex"
+            run(installer, "-ClaudeDir", target_alias, "-CodexDir", guard_codex,
+                success=False, message="路径必须是普通目录")
+            junction(project / "guard-skills.lxl-skills-backups", protected)
+            run(installer, "-ClaudeDir", project / "guard-skills", "-CodexDir", guard_codex,
+                success=False, message="路径必须是普通目录")
+            run(installer, "-ClaudeDir", source.parent, "-CodexDir", guard_codex,
+                success=False, message="安装路径与技能源码重叠")
+            foreign = project / "foreign-skills"
+            write(foreign / "lxl-skills/owner.txt", "foreign owner")
+            run(installer, "-ClaudeDir", foreign, "-CodexDir", guard_codex, "-Sync",
+                success=False, message="已有内容不属于本安装器")
+            bad_source = project / "bad-source"
+            copy_source(bad_source, omit_references=True)
+            junction(bad_source / "references", source / "references")
+            run(bad_source / "scripts/install.ps1", "-Validate",
+                success=False, message="路径必须是普通目录")
+            assert {p.relative_to(protected): p.read_bytes() for p in protected.rglob("*") if p.is_file()} == before
+            assert (foreign / "lxl-skills/owner.txt").read_text(encoding="utf-8") == "foreign owner"
+            assert not guard_codex.exists() and not (project / "guard-skills").exists()
+            print("PASS guards: target link, backup link, overlap, foreign owner, package link; sentinels unchanged")
+        finally:
+            # 仅移除本临时目录中的联接目录项，避免清理夹具时遍历其目标。
+            for link in reversed(links):
+                assert link.parent.resolve().is_relative_to(project), link
+                if os.path.lexists(link):
+                    os.rmdir(link)
+
+
 def test_install_recovery_diagnostics():
     """只读诊断必须保留未知锁和暂存备份，不触发安装或恢复。"""
     if os.name != "nt":
@@ -1318,7 +1472,7 @@ def test_compact_flow():
                 return
             raise AssertionError(code)
 
-        with patch.object(cp, "input_json", return_value=request):
+        with patch.object(cp, "input_json", side_effect=lambda: fixture_request(project, request, args.task_id)):
             for route in ("L1", "L2"):
                 for index in range(100):
                     task = f"{route}-{index:03}"
@@ -1354,7 +1508,7 @@ def test_compact_flow():
                             request.pop("report")
                             reject("INVALID_REPORT")
                             request["report"] = "标题与预期一致"
-                            with cp.socket.socket() as listener:
+                            with socket.socket() as listener:
                                 listener.bind(("127.0.0.1", 0))
                                 listener.listen()
                                 request.update(ports=[listener.getsockname()[1]], processes="exited")
@@ -1875,8 +2029,8 @@ def test_request_deadline_and_chain():
         case = dict(id="ping", acceptance_id="AC1", name="慢速响应", method="GET", path="/drip",
                     mode="read_only", expected={"status": 200, "json_equals": {"ok": True}})
         url = f"http://127.0.0.1:{server.server_port}"
-        result = sv._run_case(dict(case, timeout=.2), url)
-        assert not result["passed"] and result["elapsed_ms"] < 750 and "预算" in str(result["errors"]), result
+        result = sv._run_case(dict(case, timeout_seconds=1), url, deadline=time.monotonic()+.2)
+        assert not result["passed"] and result["elapsed_ms"] < 750 and result["errors"], result
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
             write(root / "appsettings.json", "{}")
@@ -1949,7 +2103,7 @@ class H(BaseHTTPRequestHandler):
         os._exit(23)
 HTTPServer(('127.0.0.1',int(sys.argv[1])),H).serve_forever()
 """)
-        ping = dict(id="ping", path="/ping", expected={"status": 200, "json_equals": {"ok": True}})
+        ping = dict(acceptance_id='ping', name='ping', mode='read_only', method='GET', id="ping", path="/ping", expected={"status": 200, "json_equals": {"ok": True}})
         spec = dict(cmd=[sys.executable, "-B", str(script), str(port)], cwd=temp, ports=[port],
                     data_writes=False, verify_cmd=[sys.executable, "-c", "import time; time.sleep(.2)"], cases=[ping])
         for extra in (dict(expected={"json_equals": {"ok": True}}), dict(expected={"status": 200}),
@@ -2035,13 +2189,13 @@ def test_service_verify_run_and_ports():
             "data_writes": False,
             "setup_cmd": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('created')"],
             "cases": [
-                {
+                {'acceptance_id':'get_health', 'name':'get_health', 'mode':'read_only',
                     "id": "get_health",
                     "method": "GET",
                     "url": f"http://127.0.0.1:{port}/health",
                     "expected": {"status": 200, "json_equals": {"ok": True}},
                 },
-                {
+                {'acceptance_id':'post_sort', 'name':'post_sort', "headers":{"Content-Type":"application/json"},
                     "id": "post_sort", "mode": "read_only",
                     "method": "POST",
                     "url": f"http://127.0.0.1:{port}/api/query",
@@ -2082,7 +2236,7 @@ def test_service_verify_run_and_ports():
 
         # 断言失败时仍必须执行 cleanup_cmd、停服并释放端口
         bad_spec = dict(spec)
-        bad_spec["cases"] = [{
+        bad_spec["cases"] = [{'acceptance_id':'must_fail', 'name':'must_fail', 'mode':'read_only',
             "id": "must_fail",
             "method": "GET",
             "url": f"http://127.0.0.1:{port}/health",
@@ -2190,7 +2344,7 @@ HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
                     "http_timeout": 5,
                     "http_retries": 1,
                 },
-                "cases": [{
+                "cases": [{'acceptance_id':'health', 'name':'health', 'mode':'read_only',
                     "id": "health",
                     "method": "GET",
                     "url": f"http://127.0.0.1:{port}/health",
@@ -2245,7 +2399,10 @@ HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
                     assert f"result: {verdict}" in report
                     if not success:
                         errors = " ".join(result["cases"][0]["errors"])
-                        assert all(k in errors for k in ("字段 ok", "非空", "missing-text")), errors
+                        assert all(k in errors for k in ("JSON ok", "非空", "missing-text")), errors
+                        failed = [c for c in result["cases"][0]["checks"] if not c["passed"]]
+                        assert any(c["name"] == "JSON ok" and c["expected"] is True
+                                   and type(c["actual"]) is int and c["actual"] == 1 for c in failed), failed
                         assert all(k in report for k in ("JSON ok", "非空", "missing-text")), report
                     assert ("diagnostics" in nested) == ("diagnostics" in result) == diag
                     if diag:
@@ -2396,7 +2553,7 @@ def test_service_verify_assertions_template_and_bridge():
             "cwd": str(project),
             "ports": [port],
             "ready": {"tcp_port": port, "http_url": f"http://127.0.0.1:{port}/api/list", "http_timeout": 10},
-            "cases": [{
+            "cases": [{'acceptance_id':'order_check', 'name':'order_check', 'mode':'read_only',
                 "id": "order_check",
                 "method": "GET",
                 "url": f"http://127.0.0.1:{port}/api/list",
@@ -2466,7 +2623,7 @@ def test_service_verify_assertions_template_and_bridge():
             "cmd": [sys.executable, "-B", str(srv), str(port)],
             "cwd": str(project),
             "ports": [port],
-            "cases": [{
+            "cases": [{'acceptance_id':'order_mismatch', 'name':'order_mismatch', 'mode':'read_only',
                 "id": "order_mismatch",
                 "method": "GET",
                 "url": f"http://127.0.0.1:{port}/api/list",
@@ -2570,7 +2727,7 @@ def test_service_verify_encoding_and_python_env():
                 "python", "-c",
                 "import sys; sys.stdout.buffer.write(b'\\xb3\\xc9\\xb9\\xa6\\xff|' + sys.executable.encode('utf-8'))",
             ],
-            "cases": [{"id": "ok", "method": "GET", "url": f"http://127.0.0.1:{port}/", "expected": {"status": 200, "json_equals": {"ok": True}}}],
+            "cases": [{'acceptance_id':'ok', 'name':'ok', 'mode':'read_only', "id": "ok", "method": "GET", "url": f"http://127.0.0.1:{port}/", "expected": {"status": 200, "json_equals": {"ok": True}}}],
         }
         # 在模拟 Windows 默认 GBK 控制台编码下运行，确认不再因 \\ufffd 报 UnicodeEncodeError。
         gbk_env = {**os.environ, "PYTHONIOENCODING": "gbk"}
@@ -2649,7 +2806,7 @@ def test_service_verify_redact_strict_exit_and_unified_schema():
             "data_writes": False,
             "setup_cmd": [sys.executable, "-c", "print('Host=127.0.0.1;Password=aux_pwd_123;val=manual_secret_xyz')"],
             "cases": [
-                {
+                {'acceptance_id':'unified_health', 'name':'unified_health', 'mode':'read_only',
                     "id": "unified_health",
                     "method": "GET",
                     "path": "/health",
@@ -2657,7 +2814,7 @@ def test_service_verify_redact_strict_exit_and_unified_schema():
                     "expected": {"status": 200, "json_equals": {"ok": True, "jwtKey": "jwt_secret_abc"}},
                     "select": ["sortKey", "primaryKey", "jwtKey"],
                 },
-                {
+                {'acceptance_id':'unified_list', 'name':'unified_list', 'mode':'read_only',
                     "id": "unified_list",
                     "method": "GET",
                     "path": "/list",
@@ -2684,7 +2841,7 @@ def test_service_verify_redact_strict_exit_and_unified_schema():
             "cwd": str(project),
             "ports": [port],
             "ready": {"tcp_port": port, "http_url": f"http://127.0.0.1:{port}/health", "http_timeout": 10},
-            "cases": [{"id": "fail_500", "method": "GET", "path": "/fail", "expected": {"status": 200, "text_contains": ["ok"]}}],
+            "cases": [{'acceptance_id':'fail_500', 'name':'fail_500', 'mode':'read_only', "id": "fail_500", "method": "GET", "path": "/fail", "expected": {"status": 200, "text_contains": ["ok"]}}],
         }
         proc = subprocess.run(
             [sys.executable, "-B", str(SERVICE_SCRIPT), "run", "--input", "-", "--strict-exit"],
@@ -3159,7 +3316,7 @@ def test_service_evidence_coverage():
                     authorization_scope=dict(files=["a.cs"]), stage_evidence=[],
                     manifest_meta=dict(current=dict(sha256="b" * 64, entries={})))
         out = Path(delivery.deliver(root, data, req)).read_text(encoding="utf8")
-        assert "## 测试结果" in out and "`AC1`" in out and "HTTP `200`" in out, out
+        assert "## 测试结果" in out and "`AC1`" in out and "HTTP 状态码：`200`" in out, out
         assert all(s not in out for s in ("topsecret_1", "urlpwd", "tk999")) and "'v'" in out, out
         # 正文已含 ## 测试结果时不重复追加
         req2 = dict(req, report="# 综合报告\n\n## 测试结果\n已有自述")
@@ -3334,7 +3491,7 @@ def test_side_effects_authorization_guard():
         # 2) service_verify 前置拦截未授权启服
         sv_err = service_verify(["run", "--input", "-"], dict(
             task_id="ro-task", root=str(root), cmd=[sys.executable, "-c", "pass"], cwd=str(root), ports=[18080],
-            cases=[dict(id="ping", path="/ping", expected=dict(status=200, json_equals=dict(ok=True)))]), False)
+            cases=[dict(acceptance_id='ping', name='ping', mode='read_only', method='GET', id="ping", path="/ping", expected=dict(status=200, json_equals=dict(ok=True)))]), False)
         assert sv_err["error"]["code"] == "AUTHORIZATION_SCOPE_VIOLATION", sv_err
 
         # 3) finish 拦截未授权服务进程，允许纯静态交付
@@ -3351,7 +3508,7 @@ def test_side_effects_authorization_guard():
         sv_write_err = service_verify(["run", "--input", "-"], dict(
             task_id="svc-only", root=str(root), cmd=[sys.executable, "-c", "pass"], cwd=str(root), ports=[18080],
             data_writes=True, cleanup_cmd=[sys.executable, "-c", "print('{\"remaining\":0}')"],
-            cases=[dict(id="ping", path="/ping", expected=dict(status=200, json_equals=dict(ok=True)))]), False)
+            cases=[dict(acceptance_id='ping', name='ping', mode='read_only', method='GET', id="ping", path="/ping", expected=dict(status=200, json_equals=dict(ok=True)))]), False)
         assert sv_write_err["error"]["code"] == "AUTHORIZATION_SCOPE_VIOLATION", sv_write_err
         fake_sv = dict(passed=True, failures=[], ports_released=True, data_writes=True, data_cleanup="verified_zero",
                        cleanup=dict(ok=True, exit_code=0, remaining=0),
@@ -3856,7 +4013,7 @@ def test_profile_auto_inject_and_auto_finish():
         })["result"]
         lite_sv = service_verify(["run", "--profile", "--input", "-"], payload={
             "root": str(project), "task_id": "auto-fin-lite",
-            "cases": [{"id": "c_lite", "acceptance_id": "AC-LITE", "method": "GET", "path": "/items",
+            "cases": [{'name':'c_lite', 'mode':'read_only', "id": "c_lite", "acceptance_id": "AC-LITE", "method": "GET", "path": "/items",
                        "include_body": True, "expected": {"status": 200, "json_equals": {"ok": True}}}],
         })["result"]
         assert lite_sv["passed"] is True and evidence.service_location(project, "auto-fin-lite").is_file()
@@ -3866,11 +4023,11 @@ def test_profile_auto_inject_and_auto_finish():
             "report": "# 综合报告\n\n## 改动说明\n轻路径验收完成",
         })["result"]
         lite_md = Path(fin2["report"]).read_text(encoding="utf-8")
-        assert "## 测试结果" in lite_md and "`AC-LITE`" in lite_md and "HTTP `200`" in lite_md and "items" in lite_md, lite_md
+        assert "## 测试结果" in lite_md and "`AC-LITE`" in lite_md and "HTTP 状态码：`200`" in lite_md and "items" in lite_md, lite_md
         # 6) 无 L2 检查点的 L1 运行即使传 task_id 也不应残留 .service.json
         l1_res = service_verify(["run", "--profile", "--input", "-"], payload={
             "root": str(project), "task_id": "l1-no-state",
-            "cases": [{"id": "c1", "method": "GET", "path": "/items",
+            "cases": [{'acceptance_id':'c1', 'name':'c1', 'mode':'read_only', "id": "c1", "method": "GET", "path": "/items",
                        "expected": {"status": 200, "json_equals": {"ok": True}}}],
         })["result"]
         assert l1_res["passed"] is True and not evidence.service_location(project, "l1-no-state").exists()
@@ -3905,14 +4062,16 @@ def test_git_bash_install_arguments():
         root = Path(temp).resolve()
         env = dict(os.environ, CLAUDE_CONFIG_DIR=str(root / "C"), CODEX_HOME=str(root / "X"))
         a, b = str(root / "A custom"), str(root / "B custom")
-        default_a, default_b = str(root / "C/skills"), str(root / "X/skills")
-        for args, expected in [([], []), ([a], [a, default_b]), (["", b], [default_a, b]),
-                               ([a, b], [a, b]), (["", ""], [default_a, default_b])]:
+        for args, expected in [([], {}), ([a], {"-ClaudeDir": a}), (["", b], {"-CodexDir": b}),
+                               ([a, b], {"-ClaudeDir": a, "-CodexDir": b})]:
             output = subprocess.check_output([str(bash), "-c", capture, "bash", *args], env=env,
                                              cwd=SCRIPT.parent.parent).decode("utf-8").splitlines()
             assert "-Doctor" in output, output
-            actual = [output[i+1] for i, arg in enumerate(output) if arg in ("-ClaudeDir", "-CodexDir")]
+            actual = {arg: output[i+1] for i, arg in enumerate(output) if arg in ("-ClaudeDir", "-CodexDir")}
             assert actual == expected, output
+        empty = subprocess.run([str(bash), "-c", capture, "bash", "", ""], env=env,
+                               cwd=SCRIPT.parent.parent, capture_output=True)
+        assert empty.returncode == 1 and not empty.stdout
 
 
 def test_launch_profile_endpoints():
@@ -4040,7 +4199,7 @@ def test_dotnet_env_and_junction_guards():
                 result = service_verify(["run", "--input", "-"], payload={
                     **options, "cmd": [str(wrapper), str(port)], "cwd": str(project), "ports": [port],
                     "data_writes": False, "setup_cmd": probe, "verify_cmd": probe, "cleanup_cmd": probe,
-                    "cases": [{"id": "env", "method": "GET", "path": "/",
+                    "cases": [{'acceptance_id':'env', 'name':'env', 'mode':'read_only', "id": "env", "method": "GET", "path": "/",
                                "expected": {"status": 200, "json_equals": {"asp": asp, "dot": dot}}}],
                 })["result"]
                 assert result["passed"] and result["ports_released"], result
@@ -4238,6 +4397,23 @@ def test_profile_retry_tracks_startup_files():
                     raise AssertionError("mjs fixture failure was not recorded")
         mjs_history = evidence.load_service(root, "mjs-retry")["history"]
         assert len(mjs_history) == 4 and mjs_history[0]["execution"]["input_digest"] != mjs_history[-1]["execution"]["input_digest"]
+        # 空端口让真实 CLI 停在预检，不执行夹具 EXE。只有入口发生变化才允许重试。
+        entries = [("FixtureHost.exe", str(root / "Host/bin/FixtureHost.exe"))]
+        if os.name == "nt":
+            entries.append(("FixturePathHost.exe", "FixturePathHost"))
+        with patch.dict(os.environ, PATH=str(dll.parent) + os.pathsep + os.environ.get("PATH", "")):
+            for filename, command in entries:
+                exe = dll.parent / filename
+                init_task(root, exe.stem, [exe.relative_to(root).as_posix()])
+                spec = dict(root=str(root), task_id=exe.stem, cmd=[command], runtime="dotnet", ports=[])
+                for index, expected in enumerate(("COMMAND_NOT_FOUND", "COMMAND_NOT_FOUND", "NO_PROGRESS",
+                                                  "INVALID_INPUT", "INVALID_INPUT", "NO_PROGRESS", "INVALID_INPUT")):
+                    if index in (3, 6):
+                        write(exe, "entry" if index == 3 else "updated entry")
+                    error = service_verify(["run", "--input", "-"], spec, False)["error"]
+                    assert error["code"] == expected, error
+                    if expected == "INVALID_INPUT":
+                        assert "ports" in error["message"], error
         explicit = dict(root=str(root), cwd="Host")
         sv._apply_profile_defaults(explicit)
         assert Path(explicit["cwd"]) == root / "Host" and Path(explicit["cmd"][1]) == dll
@@ -4413,12 +4589,198 @@ def test_benchmark_detects_full_workflow_regressions():
         assert any(expected in row for row in regressions(result, baseline))
 
 
+def test_credentials_redaction_preserves_raw_assertions():
+    from lxl_checkpoint import common, configuration, verification
+    saved = set(common.RUNTIME_SECRETS)
+    common.RUNTIME_SECRETS.clear()
+    secret = "trace-user:fake-trace-pass-0142"
+    try:
+        # 未登记的 JSON/连接串回显也须识别 credential；原始值只用于本进程断言。
+        for key in (*common.SENSITIVE_KEY_HINTS, "Credentials", "CLIENT_CREDENTIALS"):
+            text = json.dumps({key: secret, "orderNo": "SO-0142"})
+            assert secret not in common.redact_text(text)
+            assert "SO-0142" in common.redact_text(text)
+        assert secret not in common.redact_text("Credentials=" + secret + ";Host=localhost")
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "appsettings.json"
+            raw = dict(OtlpTracing=dict(Credentials=secret),
+                       nested=[dict(CREDENTIAL=[secret, "other-fake-secret"])],
+                       orderNo="SO-0142", sortKey="asc", key="public")
+            write(path, json.dumps(raw))
+            original = path.read_bytes()
+            config = configuration.read_jsonc(path)
+            assert config == raw and path.read_bytes() == original
+            masked = configuration.mask_value(config)
+            assert masked["OtlpTracing"]["Credentials"] == "***"
+            assert masked["nested"][0]["CREDENTIAL"] == "***"
+            assert masked["key"] == "public" and masked["sortKey"] == "asc"
+            assert secret not in common.redact_text("driver rejected " + secret)
+            checks, errors = verification.evaluate_expected(
+                {"status": 200, "json_equals": {"Credentials": secret}}, 200,
+                json.dumps({"Credentials": secret}))
+            assert not errors and all(row["passed"] for row in checks)
+            protocol = dict(id=secret, report_sha256="a" * 64, selected=dict(id=secret))
+            safe = common.safe_value(protocol, protocol=True)
+            assert safe["id"] == secret and safe["report_sha256"] == "a" * 64
+            assert secret not in safe["selected"]["id"]
+            cli = service_verify(["parse-config", "--file", str(path)])
+            assert secret not in json.dumps(cli) and "SO-0142" in json.dumps(cli)
+            selected = service_verify(["parse-config", "--file", str(path), "--key", "OtlpTracing.Credentials"])
+            assert selected["result"]["value"] == "***"
+    finally:
+        common.RUNTIME_SECRETS.clear()
+        common.RUNTIME_SECRETS.update(saved)
+
+
+def test_precise_contract_diagnostics_keep_strictness():
+    import http_suite as http
+    from lxl_checkpoint import common, delivery, flow, verification
+    case = dict(id="c1", acceptance_id="AC1", name="contract", method="GET", path="/items", mode="read_only")
+    for name in ("text_contains", "text_not_contains", "not_null"):
+        for value in ("private-assertion-value", None, {}, [""], [False]):
+            expected = {"status": 200, name: value}
+            try:
+                http.validate_case(dict(case, expected=expected), {"c1"})
+            except http.SuiteError as exc:
+                message = str(exc)
+                assert exc.code == "INVALID_CASE" and "cases[c1]" in message and "expected." + name in message
+                assert "private-assertion-value" not in message
+            else:
+                raise AssertionError("无效数组断言被接受")
+        verification.validate_expected({"status": 200, name: [], "json_equals": {"ok": True}}, case_id="c1")
+    verification.validate_expected({"status": 200, "text_contains": ["ok"]})
+    verification.validate_expected({"status": 204, "empty_body": True})
+    build = dict(command="fixture build", exit_code=0, errors=0)
+    for value, wanted in ((dict(build, warnings=1465), "warnings"),
+                          ({"exit_code": 0, "errors": 0}, "command"),
+                          (dict(build, command=""), "command"),
+                          (dict(build, errors=True), "errors"),
+                          (dict(build, exit_code=1), "exit_code")):
+        try:
+            flow.validate_execution({"status": "implementing"}, {"build": value})
+        except common.StateError as exc:
+            assert exc.code == "INVALID_EVIDENCE" and wanted in str(exc)
+        else:
+            raise AssertionError("无效构建证据被接受")
+    flow.validate_execution({"status": "implementing"}, {"build": build})
+    flow.validate_execution({"status": "implementing"}, {"build": {"not_applicable": "无构建项目"}})
+    data = dict(evidence_version=1, verification_goal="business", acceptance_ids=["AC1", "AC-CLEANUP"])
+    try:
+        delivery.coverage(data, {}, None)
+    except common.StateError as exc:
+        assert exc.code == "COVERAGE_MISSING"
+        assert all(key in str(exc) for key in ("AC1", "AC-CLEANUP", "business_checks", "source", "actual"))
+    else:
+        raise AssertionError("缺失验收证据仍签发")
+    checks = [dict(acceptance_id=key, expected="0", actual="0", source="实测", passed=True)
+              for key in data["acceptance_ids"]]
+    assert delivery.coverage(data, {"business_checks": checks}, None) == []
+
+
+def test_validate_only_has_no_side_effects():
+    import hashlib
+    import socket
+    from unittest.mock import patch
+    import http_suite as http
+
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        write(root / "appsettings.json", "{}")
+        case = dict(id="c1", acceptance_id="AC1", name="只读校验", method="GET", path="/items",
+                    mode="read_only", expected={"status": 200, "text_contains": ["ok"]})
+        suite = dict(task_id="validate", requirement_revision=1, base_url="http://127.0.0.1:1",
+                     config_source="appsettings.json", report=".lxl-skills/deliveries/validate.md", cases=[case])
+        path = root / "suite.json"
+        argv = [str(HTTP_SCRIPT), "--root", str(root), "--input", str(path), "--validate-only",
+                "--export-suite", ".lxl-skills/suites/validated.json"]
+        def snapshot():
+            return {p.relative_to(root).as_posix(): p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
+        def validate(value, error=None):
+            write(path, json.dumps({"suite": value}))
+            before = snapshot()
+            with patch.object(sys, "argv", argv), \
+                    patch.object(http, "execute", side_effect=AssertionError("不可执行正式套件")), \
+                    patch.object(subprocess, "run", side_effect=AssertionError("不可执行外部命令")), \
+                    patch.object(subprocess, "Popen", side_effect=AssertionError("不可创建子进程")), \
+                    patch.object(socket, "create_connection", side_effect=AssertionError("不可请求网络")):
+                try:
+                    result = http.main()
+                except http.SuiteError as exc:
+                    assert error and exc.code == error, exc
+                else:
+                    assert error is None and result == {"result": "validated", "executed": False}
+            assert snapshot() == before, "预检改变了文件或目录"
+        validate(suite)
+        validate(dict(suite, cases=[dict(case, expected={"status": 200, "text_contains": "ok"})]), "INVALID_CASE")
+        validate(dict(suite, report="probe.md"), "INVALID_REPORT")
+        spoofed = dict(suite, _nested_service=True, _external_cleanup=True,
+                       cases=[dict(case, method="POST", mode="write_isolated", extract={"id": "data.id"})])
+        validate(spoofed, "CLEANUP_REQUIRED")
+        # 跨版本预检只核实旧报告，不提前归档或写入新版状态。
+        old = "---\nartifact: test_report\ntask_id: validate\nrequirement_revision: 1\n---\n# 测试结果\n"
+        (root / suite["report"]).parent.mkdir(parents=True, exist_ok=True)
+        (root / suite["report"]).write_bytes(old.encode())
+        validate(dict(suite, requirement_revision=2, report_sha256=hashlib.sha256(old.encode()).hexdigest()))
+        # 真实 CLI 也必须使用独立的 validated 结果和原错误退出码。
+        write(path, json.dumps({"suite": dict(suite, requirement_revision=2, report_sha256=hashlib.sha256(old.encode()).hexdigest())}))
+        before = snapshot()
+        result = subprocess.run([sys.executable, "-B", *argv], capture_output=True, check=False)
+        assert result.returncode == 0 and json.loads(result.stdout)["result"]["executed"] is False
+        assert snapshot() == before
+        write(path, json.dumps({"suite": dict(suite, cases=[dict(case, expected={"status": 200, "not_null": "data.id"})])}))
+        before = snapshot()
+        result = subprocess.run([sys.executable, "-B", *argv], capture_output=True, check=False)
+        assert result.returncode == 2 and json.loads(result.stdout)["error"]["code"] == "INVALID_CASE"
+        assert snapshot() == before
+        # 已冻结的真实计划仍拒绝断言变化；校验不能覆盖报告或解除冻结。
+        requests = []
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            frozen = dict(suite, task_id="frozen", report=".lxl-skills/deliveries/frozen.md",
+                          base_url=f"http://127.0.0.1:{server.server_port}")
+            assert http.execute(root, {"suite": frozen})["result"] == "passed"
+            assert len(requests) == 1
+            validate(frozen)
+            validate(dict(frozen, cases=[dict(case, expected={"status": 200, "text_contains": ["changed"]})]), "PLAN_CHANGED")
+            assert len(requests) == 1
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+        assert not thread.is_alive()
+
+
 def main():
+    from consistency_tests import (test_confirmation_contracts, test_independent_execution_receipts,
+        test_native_question_card_parity, test_reply_cli_and_real_powershell_utf8, test_shared_http_contract_and_evidence,
+        test_explicit_dotnet_runtime_contract, test_release_record_gate, test_installer_single_codex_entry)
     # Windows CI 默认 cp1252，打印中文失败信息会二次崩溃并掩盖真因。
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     tests = [
+        test_confirmation_contracts,
+        test_independent_execution_receipts,
+        test_native_question_card_parity,
+        test_reply_cli_and_real_powershell_utf8,
+        test_shared_http_contract_and_evidence,
+        test_explicit_dotnet_runtime_contract,
+        test_release_record_gate,
+        test_installer_single_codex_entry,
+        test_install_source_aliases_preserve_guards,
+        test_credentials_redaction_preserves_raw_assertions,
+        test_precise_contract_diagnostics_keep_strictness,
+        test_validate_only_has_no_side_effects,
         test_overlapping_redaction_and_scope_identity,
         test_service_binding_changes_reject_old_results,
         test_benchmark_detects_full_workflow_regressions,

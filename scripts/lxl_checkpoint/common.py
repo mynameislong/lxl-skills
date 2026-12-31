@@ -17,29 +17,34 @@ SENSITIVE_KEY_HINTS = (
     "password", "passwd", "pwd", "secret", "token", "apikey", "api_key",
     "authorization", "cookie", "accesskey", "privatekey", "clientsecret",
     "jwtkey", "signingkey", "certpass", "encryptkey", "refreshtoken",
-    "refresh_token",
+    "refresh_token", "credential",
 )
 CONNECTION_KEY_HINTS = SENSITIVE_KEY_HINTS + ("requirepass", "accountkey")
 CONN_SECRET_RE = re.compile(
-    r"(?ai)(\b(?:password|pwd|secret|token|apikey|api_key|requirepass|accountkey|accesskey)\s*=\s*)"
+    r"(?ai)(\b(?:password|pwd|secret|token|apikey|api_key|requirepass|accountkey|accesskey|credentials?)\s*=\s*)"
     r'''(?:"(?:""|[^"\r\n])*"|'(?:''|[^'\r\n])*'|[^;,\r\n]+)'''
 )
 URI_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)")
 AUTH_SCHEME_RE = re.compile(r"(?ai)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{6,})")
 JSON_SECRET_RE = re.compile(
-    r'(?ai)("([^"]*(?:password|passwd|pwd|secret|token|apikey|api_key|authorization|cookie|accesskey|privatekey|clientsecret|jwtkey|signingkey|certpass|encryptkey|refreshtoken|refresh_token)[^"]*)"\s*:\s*")((?:\\.|[^"\\])*)(")'
+    # 子串识别中如 clientsecret 已被 secret 覆盖，编译时去掉等价分支。
+    r'(?ai)("([^"]*(?:' + "|".join(re.escape(hint) for hint in SENSITIVE_KEY_HINTS
+        if not any(other != hint and other in hint for other in SENSITIVE_KEY_HINTS))
+    + r')[^"]*)"\s*:\s*")((?:\\.|[^"\\])*)(")'
 )
 RUNTIME_SECRETS = set()
 # 工具协议字段参与后续匹配；展示脱敏不能改变编号、摘要、状态或清理归属。
 PROTOCOL_FIELDS = frozenset((
-    "id", "acceptance_id", "task", "task_id", "input_digest", "report_sha256",
+    "id", "case_id", "acceptance_id", "task", "task_id", "input_digest", "report_sha256",
     "report", "result", "final_result", "data_cleanup", "stop_method", "status", "method", "target_sha256",
+    "mode", "transport",
 ))
 
 
 def register_secrets(value, key=""):
     """仅登记当前进程已读取的凭据，供无标签异常和回显脱敏。"""
-    if any(hint in key.lower() for hint in SENSITIVE_KEY_HINTS) and type(value) in (str, int, float):
+    low = key.lower()
+    if low and any(hint in low for hint in SENSITIVE_KEY_HINTS) and type(value) in (str, int, float):
         if str(value):
             RUNTIME_SECRETS.add(str(value))
     if isinstance(value, dict):
@@ -72,7 +77,7 @@ def safe_value(value, *, protocol=False):
 
 def mask_string(value: str, key: str = "") -> str:
     low = key.lower()
-    if any(hint in low for hint in SENSITIVE_KEY_HINTS):
+    if low and any(hint in low for hint in SENSITIVE_KEY_HINTS):
         return "***"
     masked = value
     text_lower = value.lower()
@@ -152,6 +157,18 @@ def decode_stdin_bytes(raw: bytes) -> str:
         if enc.lower().replace("_", "-") in ("utf-8", "utf8"):
             raise
         return raw.decode(enc)
+
+
+def decode_output_bytes(raw: bytes | None) -> str:
+    """按 utf-8 -> gbk 顺序容错解码子进程字节输出，避免 Windows 中文输出解码崩溃。"""
+    if not raw:
+        return ""
+    for enc in ("utf-8", "gbk"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
 
 
 def is_link(info):

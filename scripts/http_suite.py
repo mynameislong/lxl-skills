@@ -11,7 +11,6 @@ import os
 import re
 import shlex
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -22,11 +21,11 @@ from pathlib import Path
 from urllib.parse import urlsplit, parse_qsl, unquote
 
 if __package__:
-    from .lxl_checkpoint import common, evidence
-    from .lxl_checkpoint.verification import evaluate_expected, json_equal, json_path, pending_cleanup, validate_expected
+    from .lxl_checkpoint import common, configuration, evidence
+    from .lxl_checkpoint.verification import evaluate_expected, json_equal, json_path, pending_cleanup, render_case_details, validate_expected
 else:
-    from lxl_checkpoint import common, evidence
-    from lxl_checkpoint.verification import evaluate_expected, json_equal, json_path, pending_cleanup, validate_expected
+    from lxl_checkpoint import common, configuration, evidence
+    from lxl_checkpoint.verification import evaluate_expected, json_equal, json_path, pending_cleanup, render_case_details, validate_expected
 
 MODES = {"read_only", "write_isolated", "shared_fixture", "dependent"}
 ID = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
@@ -46,18 +45,6 @@ CONFIG_NAME_RE = re.compile(
     r")$",
     re.IGNORECASE,
 )
-
-
-def _decode_output(raw):
-    """按 utf-8 -> gbk 顺序容错解码子进程字节输出，避免 Windows 中文 curl 报错乱码。"""
-    if not raw:
-        return ""
-    for enc in ("utf-8", "gbk"):
-        try:
-            return raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", errors="replace")
 
 
 def is_allowed_config_source(rel_path):
@@ -234,6 +221,9 @@ def validate_case(case, known_ids, *, is_cleanup=False, business_ids=None):
         bad("INVALID_CASE", f"Case {case['id']} requires method")
     if not isinstance(case["path"], str) or not case["path"].startswith("/"):
         bad("INVALID_CASE", f"Case {case['id']} path must start with /")
+    if "select" in case and (not isinstance(case["select"], list) or any(
+            not isinstance(path, str) or not path.strip() for path in case["select"])):
+        bad("INVALID_CASE", "select must be a list of JSON paths")
     # 缺失模式的写请求不能混入并发只读队列，整批校验通过后才允许发请求。
     mode = case.get("mode")
     if not isinstance(mode, str) or mode not in MODES:
@@ -372,17 +362,9 @@ def validate_plan(suite, *, allow_large=False):
         validate_case(case, known)
         extract_map[case["id"]] = case.get("extract") or ()
         dep_map[case["id"]] = case.get("depends_on", ())
-        if "headers" in case:
-            header_rows(case["headers"])
-        if "body" in case:
-            request_body(case)
+        validate_request(case, suite.get("timeout_seconds", 15))
         if is_write_case(case):
-            if case["mode"] == "read_only":
-                bad("INVALID_CASE", "写入不能声明为只读")
             writes.add(case["id"])
-        timeout = case.get("timeout_seconds", suite.get("timeout_seconds", 15))
-        if type(timeout) is not int or not 1 <= timeout <= 300:
-            bad("INVALID_CASE", "超时必须为 1～300 秒")
     # 整批先排除循环依赖，避免已执行写入后才发现计划不可执行。
     if suite.get("transport", "curl") != "curl":
         bad("INVALID_SUITE", "transport 仅支持 curl")
@@ -536,6 +518,16 @@ def validate_plan(suite, *, allow_large=False):
     return order
 
 
+def validate_request(case, default_timeout=15):
+    header_rows(case.get("headers"))
+    request_body(case)
+    if is_write_case(case) and case["mode"] == "read_only":
+        bad("INVALID_CASE", "Write requests cannot use read_only mode")
+    timeout = case.get("timeout_seconds", default_timeout)
+    if type(timeout) is not int or not 1 <= timeout <= 300:
+        bad("INVALID_CASE", "timeout_seconds must be an integer from 1 to 300")
+
+
 def header_rows(headers):
     if headers is None:
         return []
@@ -579,8 +571,9 @@ def curl_command(executable, suite, case, body_text):
     timeout = case.get("timeout_seconds", suite.get("timeout_seconds", 15))
     if type(timeout) is not int or not 1 <= timeout <= 300:
         bad("INVALID_CASE", f"Case {case['id']} has invalid timeout")
-    command = [executable, "--silent", "--show-error", "--max-time", str(timeout),
-               "--request", case["method"].upper(), "--url", url,
+    method = case["method"].upper()
+    command = [executable, "--globoff", "--silent", "--show-error", "--max-time", str(timeout),
+               "--request", method, "--url", url,
                "--write-out", "\n%{http_code}"]
     noproxy_opt = suite.get("noproxy")
     if noproxy_opt is True:
@@ -591,6 +584,12 @@ def curl_command(executable, suite, case, body_text):
             command.extend(["--noproxy", "*"])
     for name, value in header_rows(case.get("headers")):
         command.extend(["--header", f"{name}: {value}"])
+    if method == "HEAD":
+        if body_text is None:
+            command.extend(["--head", "--no-include"])
+        else:
+            # --head 与 --data-binary 互斥；按连接结束读取，不等待 HEAD 声明的正文长度。
+            command.extend(["--ignore-content-length", "--header", "Connection: close"])
     if body_text is not None:
         command.extend(["--data-binary", "@-"])
     return command
@@ -657,6 +656,10 @@ def _execute_case(executable, suite, case, deadline, extra_secrets=None):
     started = time.perf_counter()
     body_text = request_body(case)
     headers = header_rows(case.get("headers"))
+    if case["method"].upper() == "HEAD" and body_text is not None:
+        # 不让调用方的 keep-alive 与 curl_command 追加的 close 冲突；报告使用实际上送的头。
+        headers = [(name, value) for name, value in headers if name.lower() != "connection"]
+        case = dict(case, headers=dict(headers))
     command = curl_command(executable, suite, case, body_text)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -671,7 +674,7 @@ def _execute_case(executable, suite, case, deadline, extra_secrets=None):
         raw, separator, code = result.stdout.rpartition(b"\n")
         status = int(code) if separator and code.isdigit() else None
         raw_body = (raw if separator else result.stdout).decode("utf-8", errors="replace")
-        stderr = _decode_output(result.stderr).strip()
+        stderr = common.decode_output_bytes(result.stderr).strip()
         # 完整正文仍供断言；进入 JSON 解析前释放 curl 字节及切片副本。
         del raw, result
     except subprocess.TimeoutExpired:
@@ -685,12 +688,18 @@ def _execute_case(executable, suite, case, deadline, extra_secrets=None):
         stderr = str(exc)
         raw_body = ""
     elapsed = round((time.perf_counter() - started) * 1000)
-    secrets = list(suite.get("redact", []))
-    if extra_secrets:
-        secrets.extend(extra_secrets)
-    # 提取和断言共用解析结果；纯文本用例不构建 JSON 树。
-    parsed_body = parse_response(raw_body) if case.get("extract") else None
-    checks = evaluate(case, status, raw_body, exit_code, redact(stderr, secrets), parsed_body)
+    # 先合并全局、套件和本次请求的凭据，避免短值先替换后泄露长值尾部。
+    secrets = common.RUNTIME_SECRETS.union(suite.get("redact", []), extra_secrets or ())
+    for name, value in headers:
+        if name.lower() in SECRET_HEADERS and value.strip():
+            secrets.add(value)
+            if match := common.AUTH_SCHEME_RE.search(value):
+                secrets.add(match[2])
+    # 先识别需要按字段脱敏的 JSON，和断言、提取共用解析结果。
+    lower = raw_body[:8193].lower()
+    mask_body = bool(secrets) or "\\" in lower or any(hint in lower for hint in common.SENSITIVE_KEY_HINTS)
+    parsed_body = parse_response(raw_body) if case.get("extract") or case.get("select") or mask_body else None
+    checks = evaluate(case, status, raw_body, exit_code, stderr, parsed_body)
     extracted = {}
     extracted_secrets = []
     if case.get("extract"):
@@ -708,20 +717,80 @@ def _execute_case(executable, suite, case, deadline, extra_secrets=None):
             else:
                 text_val = str(val)
                 extracted[var_name] = text_val
+                if (var_name in secret_names or any(h in var_name.lower() for h in SECRET_VAR_HINTS)
+                        or any(h in expr.lower() for h in common.SENSITIVE_KEY_HINTS)):
+                    extracted_secrets.append(text_val)
+                    secrets.add(text_val)
+                    text_val = "[REDACTED]"
                 checks.append({
                     "name": f"extract {var_name}",
                     "expected": "已提取",
-                    "actual": "[REDACTED]" if (var_name in secret_names or any(h in var_name.lower() for h in SECRET_VAR_HINTS)) else text_val,
+                    "actual": text_val,
                     "passed": True,
                 })
-                if var_name in secret_names or any(h in var_name.lower() for h in SECRET_VAR_HINTS):
-                    extracted_secrets.append(text_val)
-                    secrets.append(text_val)
-    # 截取时向后保留脱敏值的最大长度，避免切断跨边界的敏感值。
-    overlap = max((len(x) for x in secrets), default=0)
-    safe_body = redact(raw_body[:8193 + overlap], secrets)
-    safe_stderr = redact(stderr, secrets)
+
+    def safe(value, path="", budget=None):
+        if path and any(hint in path.lower() for hint in common.SENSITIVE_KEY_HINTS):
+            return "***"
+        if isinstance(value, (dict, list)):
+            obj = isinstance(value, dict)
+            masked = {} if obj else []
+            for key, item in (value.items() if obj else enumerate(value)):
+                # 按序列化长度下界扣减，预览已满就停止复制；断言、选取和请求不设上限。
+                if budget is not None:
+                    if budget[0] <= 0:
+                        break
+                    budget[0] -= len(key) + 3 if obj else 1
+                if obj:
+                    shown = common.redact_secrets(key, secrets, replacement="***") if secrets else key
+                    masked[shown.encode("utf8", "backslashreplace").decode()] = safe(item, key, budget)
+                else:
+                    masked.append(safe(item, budget=budget))
+            return masked
+        if isinstance(value, str):
+            value = common.redact_secrets(value, secrets, replacement="***")
+            value = value.encode("utf8", "backslashreplace").decode()
+        elif type(value) in (int, float) and str(value) in secrets:
+            return "***"
+        masked = configuration.mask_value(value)
+        if budget is not None and isinstance(masked, str):
+            budget[0] -= len(masked)
+        return masked
+
+    for check in checks:
+        check["actual"] = safe(check["actual"], check["name"])
+        if check["name"] in ("response contains", "response not contains"):
+            prefix = "不含 " if check["name"] == "response not contains" else ""
+            fragment = check["expected"][len(prefix):]
+            _, value = parse_response(fragment)
+            if isinstance(value, (dict, list)):
+                check["expected"] = prefix + json.dumps(safe(value), ensure_ascii=False, separators=(",", ":"))
+            elif any(hint in key for key in re.findall(r'"([^"\n]+)"\s*:', fragment.lower())
+                     for hint in common.SENSITIVE_KEY_HINTS):
+                # 断言可只截取 JSON 的一部分，无法从片段确定敏感值的结束位置。
+                check["expected"] = prefix + "***"
+        if not check["name"].startswith("not_null "):
+            check["expected"] = safe(check["expected"], check["name"])
+        check["name"] = common.redact_text(check["name"], secrets)
+
+    # 按完整字段遮盖再截断。文本中连续替换会缩短前文，有凭据时不能预先切断原文。
+    if (mask_body or extracted_secrets) and isinstance(parsed_body[1], (dict, list)):
+        budget = [8193]
+        preview = json.dumps(safe(parsed_body[1], budget=budget), ensure_ascii=False, separators=(",", ":"))
+        truncated = budget[0] <= 0
+    else:
+        preview = raw_body if secrets else raw_body[:8193]
+        truncated = len(preview) < len(raw_body)
+    safe_body = redact(preview, secrets)
+    if truncated or len(safe_body) > 8192:
+        safe_body = safe_body[:8192] + "\n[响应已节选，断言使用完整正文]"
+    request = case.get("body")
+    if isinstance(request, str):
+        _, request = parse_response(request)
+    if isinstance(request, (dict, list)):
+        body_text = json.dumps(safe(request), ensure_ascii=False, separators=(",", ":"))
     safe_request = redact(body_text or "", secrets)
+    safe_stderr = redact(stderr, secrets)
     passed = bool(checks) and all(check["passed"] for check in checks)
     metadata = {
         "case_id": case["id"],
@@ -740,8 +809,15 @@ def _execute_case(executable, suite, case, deadline, extra_secrets=None):
         **metadata,
         "acceptance_id": case["acceptance_id"],
         "name": case["name"],
-        "response": safe_body if len(raw_body) <= 8192 else safe_body[:8192] + "\n[响应已节选，断言使用完整正文]",
+        "response": safe_body,
     }
+    if case.get("select"):
+        _, parsed = parsed_body
+        selected = {}
+        for path in case["select"]:
+            found, value = json_path(parsed, path)
+            selected[common.redact_secrets(path, secrets, replacement="***")] = safe(value, path) if found else "<MISSING>"
+        row["selected"] = selected
     if extracted:
         row["_extracted"] = extracted
     if extracted_secrets:
@@ -1018,53 +1094,6 @@ def validate_rechecks(suite):
             bad("INVALID_CASE", "请为指定残留数量或列表长度断言整数零")
 
 
-def render_case_details(lines, item):
-    if "saved" in item:
-        lines.extend([item["saved"], ""])
-        return
-    lines.extend([
-        f"<details><summary>{item['case_id']} {item['name']} · {item['result']}</summary>",
-        "",
-        f"- 验收标准：`{item['acceptance_id']}`",
-        f"- 结果：**{item['result']}**",
-    ])
-    if "pending" in item:
-        lines.append(f"- 待核实编号：{item['pending']}")
-    if "resolved" in item:
-        lines.append(f"- 已核实零残留：{item['resolved']}")
-    if item["result"] == "skipped":
-        lines.extend([f"- 原因：{item['reason']}", "", "</details>", ""])
-        return
-    lines.extend([
-        f"- 执行方式：`{item.get('mode', '')}`，传输：{item.get('transport', '未确认')}",
-        f"- HTTP 状态码：`{item['status'] if item['status'] is not None else '未取得'}`",
-        f"- 耗时：{item.get('elapsed_ms', 0)} ms",
-        "",
-        "请求示例：",
-        "",
-        "```text",
-        item.get("command", ""),
-        "```",
-    ])
-    if item.get("request_body"):
-        lines.extend(["", "请求体：", "", "```text", item["request_body"], "```"])
-    lines.extend([
-        "",
-        "返回结果：",
-        "",
-        "```text",
-        item.get("response", ""),
-        "```",
-        "",
-        "断言：",
-        "",
-    ])
-    for check in item.get("checks", []):
-        lines.append(
-            f"- {check['name']}：预期 `{check['expected']}`，实际 `{check['actual']}`，"
-            f"{'通过' if check['passed'] else '失败'}")
-    lines.extend(["", "</details>", ""])
-
 
 def markdown_report(suite, results, cleanup_results=None):
     cleanup_results = cleanup_results or []
@@ -1102,6 +1131,8 @@ def markdown_report(suite, results, cleanup_results=None):
             if row.get("_owners"):
                 owners[row["pending"]] = row["_owners"]
     overall = "passed" if not (failed or skipped or c_failed or pending) else "failed"
+    all_secrets = common.RUNTIME_SECRETS.union(suite.get("redact", []), suite.get("_runtime_secrets", []))
+    delivery = redact(suite.get("delivery", ""), all_secrets)
     lines = [
         "---",
         "artifact: test_report",
@@ -1120,25 +1151,46 @@ def markdown_report(suite, results, cleanup_results=None):
         "",
         "# 综合交付报告",
         "",
-        suite.get("delivery", ""),
+        delivery,
         "",
         "## 测试结果",
         "",
-        f"- 配置来源：`{suite['config_source']}`",
-        f"- 目标：`{suite['base_url']}`",
+        f"- 配置来源：`{redact(suite['config_source'], all_secrets)}`",
+        f"- 目标：`{redact(suite['base_url'], all_secrets)}`",
         f"- 通过：{passed}，失败：{failed}，未执行：{skipped}",
         "",
     ]
-    # 将脱敏后的明细按用例保存，后续重验不再从用户 Markdown 反解析状态。
+    # 历史业务和清理明细只保存了文本。只保留工具生成的标题前缀和协议行，
+    # 用例名、请求、响应及断言按本轮新增的凭据重新脱敏。
+    history = {item["case_id"]: item["saved"] for item in results if "saved" in item}
+    history[None] = suite.get("_previous_cleanup_raw", "")
+    for key, text in history.items():
+        if not text or not all_secrets:
+            continue
+        fields = re.split(
+            r"^(<details><summary>[A-Za-z0-9_-]+ )([^\n]*)"
+            r"( · (?:passed|failed|skipped)</summary>\n\n- 验收标准：`[^`\n]+`\n- 结果：\*\*(?:passed|failed|skipped)\*\*"
+            r"(?:\n- (?:待核实编号|已核实零残留)：(?:`[^`\n]+`|[A-Za-z0-9_-]+:[A-Za-z0-9_-]+))*"
+            rf"(?:\n- 执行方式：`(?:{'|'.join(MODES)})`，传输：curl)?)$", text, flags=re.M)
+        fields[::2] = [redact(part, all_secrets) for part in fields[::2]]
+        history[key] = "".join(fields)
+    previous_cleanup = history.pop(None)
+    report_fields = common.PROTOCOL_FIELDS | {"pending", "resolved"}
+    details = []
+    for item in (*results, *cleanup_results):
+        if "saved" in item:
+            details.append(history[item["case_id"]])
+            continue
+        shown = {k: v if k in report_fields else sanitize_value(v, all_secrets) for k, v in item.items()}
+        rendered = []
+        render_case_details(rendered, shown)
+        details.append("\n".join(rendered).strip())
     saved_rows = []
-    all_secrets = list(suite.get("redact", [])) + list(suite.get("_runtime_secrets", []))
-    for item in results:
-        start = len(lines)
-        render_case_details(lines, item)
+    for item, detail in zip(results, details):
+        lines.extend([detail, ""])
         saved_rows.append(dict(case_id=item["case_id"], acceptance_id=item.get("acceptance_id"), result=item["result"],
-                               saved=redact(chr(10).join(lines[start:]).strip(), all_secrets)))
+                               saved=detail))
     history_start = len(lines)
-    previous_cleanup = suite.get("_previous_cleanup_raw", "")
     if cleanup_results:
         lines.extend([
             "## 清理结果",
@@ -1146,8 +1198,8 @@ def markdown_report(suite, results, cleanup_results=None):
             f"- 通过：{c_passed}，失败：{c_failed}，未执行：{c_skipped}",
             "",
         ])
-        for item in cleanup_results:
-            render_case_details(lines, item)
+        for detail in details[len(results):]:
+            lines.extend([detail, ""])
         if previous_cleanup:
             cleaned_prev = previous_cleanup.replace("### 历次清理记录\n\n", "").strip()
             if cleaned_prev:
@@ -1156,8 +1208,7 @@ def markdown_report(suite, results, cleanup_results=None):
         lines.extend(["## 清理结果", "", previous_cleanup, ""])
     suite["_run"].update(rows=saved_rows, dependencies=dependencies, owners=owners,
                          pending=sorted(pending), contracts=suite["_contracts"], deletions=suite["_deletions"],
-                         history=redact(chr(10).join(lines[history_start + 1:]).strip(), all_secrets),
-                         delivery=redact(suite.get("delivery", ""), all_secrets))
+                         history="\n".join(lines[history_start + 1:]).strip(), delivery=delivery)
     totals = {
         "passed": passed,
         "failed": failed,
@@ -1168,8 +1219,7 @@ def markdown_report(suite, results, cleanup_results=None):
         totals["cleanup_pending"] = sorted(pending)
     if cleanup_results:
         totals["cleanup"] = {"passed": c_passed, "failed": c_failed, "skipped": c_skipped}
-    header, sep, body = ("\n".join(lines).rstrip() + "\n").partition("\n---\n")
-    return header + sep + redact(body, all_secrets), totals
+    return "\n".join(lines).rstrip() + "\n", totals
 
 
 def preserve_previous_revision(path, suite, *, dry_run=False):
@@ -1589,8 +1639,10 @@ def main():
     parser = argparse.ArgumentParser(description="Run an lxl-skills curl suite")
     parser.add_argument("--root", required=True)
     parser.add_argument("--input", required=True)
+    parser.add_argument("--strict-exit", action="store_true", help="Exit 1 when executed acceptance fails")
     parser.add_argument("--details", action="store_true", help="返回本轮全部用例摘要")
     parser.add_argument("--diagnostics", action="store_true", help="附加只读阶段耗时，不改变验收判定")
+    parser.add_argument("--validate-only", action="store_true", help="仅复用只读预检；不发请求、不落盘，不代表验收通过")
     parser.add_argument("--base-suite", help="合并运行 .lxl-skills/suites/ 下的基础回归套件")
     parser.add_argument("--export-suite", help="全部通过后导出脱敏回归套件到 .lxl-skills/suites/")
     parser.add_argument("--nested-service", action="store_true", help=argparse.SUPPRESS)
@@ -1609,15 +1661,22 @@ def main():
         else:
             suite_obj.pop("_nested_service", None)
         payload = {**payload, "suite": suite_obj}
-    return execute(root, payload, details=args.details,
+    if args.validate_only:
+        preflight(root, payload, args.base_suite, args.export_suite)
+        return {"result": "validated", "executed": False}
+    result = execute(root, payload, details=args.details,
                    base_suite=args.base_suite, export_suite=args.export_suite,
                    diagnostics=args.diagnostics)
+    return result
 
 
 if __name__ == "__main__":
     try:
-        print(json.dumps({"ok": True, "result": main()}, ensure_ascii=True,
+        result = main()
+        print(json.dumps({"ok": True, "result": result}, ensure_ascii=True,
                          separators=(",", ":")))
+        if "--strict-exit" in sys.argv[1:] and result.get("result") == "failed":
+            raise SystemExit(1)
     except SuiteError as exc:
         error = {"code": exc.code, "message": common.redact_text(str(exc))}
         if getattr(exc, "recovery", None):

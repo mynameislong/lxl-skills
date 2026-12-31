@@ -6,6 +6,7 @@ from pathlib import Path, PurePosixPath
 
 from .common import bad, is_link, relative, timestamp
 from .manifest import changed, inline_manifest
+from .interaction import validate_confirmation
 
 SKILL_ROOT = Path(__file__).resolve().parents[2]
 STAGES = {"authorized", "requirement_reviewing", "awaiting_confirmation", "implementing",
@@ -31,7 +32,8 @@ RECONFIRM_STAGES = {"implementing", "reviewing", "test_preparation", "test_revie
 for stage in RECONFIRM_STAGES:
     FLOW[stage, "awaiting_confirmation"] = "needs_confirmation"
 REQUIRED_RULES = {
-    "requirement_reviewing": {"references/intake.md", "references/templates.md"},
+    "requirement_reviewing": {"references/intake.md", "references/templates.md", "references/questions.md"},
+    "awaiting_confirmation": {"references/questions.md"},
     "implementing": {"agents/reviewer.md"},
     "reviewing": {"agents/reviewer.md", "references/templates.md"},
     "test_preparation": {"agents/reviewer.md", "references/test-report.md"},
@@ -43,6 +45,8 @@ REQUIRED_RULES = {
 }
 # 文档合并前已落盘的完整规则集合，仅用于读取历史阶段记录。
 LEGACY_REQUIRED_RULES = {
+    "requirement_reviewing": {"references/intake.md", "references/templates.md"},
+    "awaiting_confirmation": set(),
     "implementing": {"references/code-quality.md"},
     "reviewing": {"agents/reviewer.md", "references/change-detection.md",
                   "references/code-quality.md", "references/review-tables.md"},
@@ -259,6 +263,18 @@ def validate_goal(data):
 
 def validate_execution(data, row):
     stage = data["status"]
+    if row.get("review_mode") == "role_isolated" and data.get("evidence_version", 0) >= 3:
+        approval = row.get("approval_record")
+        if (not nonempty(row.get("approval")) or not isinstance(approval, dict)
+                or not nonempty(approval.get("source")) or approval.get("stage") != stage
+                or type(approval.get("requirement_revision")) is not int
+                or approval["requirement_revision"] != data["requirement_revision"]):
+            bad("INVALID_EVIDENCE", "降级授权须记录当前阶段、需求版本及真实用户答复来源")
+        for prior in data["stage_evidence"]:
+            previous = prior.get("approval_record")
+            if (previous and previous["source"].strip() == approval["source"].strip()
+                    and (prior["from"] != stage or prior["requirement_revision"] != data["requirement_revision"])):
+                bad("INVALID_EVIDENCE", "不能跨阶段或需求版本复用降级授权答复")
     if stage == "implementing":
         build = row.get("build")
         if not isinstance(build, dict):
@@ -267,10 +283,29 @@ def validate_execution(data, row):
             return
         if (set(build) != {"command", "exit_code", "errors"} or not nonempty(build.get("command"))
                 or any(type(build[k]) is not int or build[k] != 0 for k in ("exit_code", "errors"))):
-            bad("INVALID_EVIDENCE", "构建须有命令、退出码 0 和错误数 0")
+            # 仅在拒绝分支解释契约，不改变成功路径或自动修正证据。
+            required = {"command", "exit_code", "errors"}
+            if set(build) != required:
+                missing = sorted(required - build.keys())
+                extra = sorted(str(key) for key in build.keys() - required)
+                bad("INVALID_EVIDENCE", f"implementing.build 字段不符：缺少 {missing}；多余 {extra}；"
+                    "仅接受 command、exit_code、errors（无需构建则仅填 not_applicable）")
+            if not nonempty(build.get("command")):
+                bad("INVALID_EVIDENCE", "implementing.build.command 须为非空字符串")
+            invalid = [key for key in ("exit_code", "errors") if type(build[key]) is not int or build[key] != 0]
+            bad("INVALID_EVIDENCE", f"implementing.build 的 {invalid} 须为整数 0（不接受布尔值）")
     if row.get("review_mode") == "independent" and stage in ("reviewing", "test_reviewing", "verifying"):
         if not all(nonempty(row.get(k)) for k in ("executor", "source")):
             bad("INVALID_EVIDENCE", "独立执行须记录执行者和结果来源")
+        if data.get("evidence_version", 0) >= 3:
+            execution = row.get("execution")
+            if (not isinstance(execution, dict) or not all(nonempty(execution.get(k)) for k in (
+                    "agent_id", "task_id", "summary")) or execution.get("status") != "completed"
+                    or execution.get("result") != "passed" or execution["agent_id"] != row["executor"]
+                    or type(execution.get("requirement_revision")) is not int
+                    or execution["requirement_revision"] != data["requirement_revision"]
+                    or execution.get("manifest_sha256") != data["manifest_meta"]["current"]["sha256"]):
+                bad("INVALID_EVIDENCE", "独立角色须有真实 agent/task 标识、完成结果及当前需求版本和变更摘要；不可用时报告 blocked")
         if stage == "verifying":
             for prior in reversed(data["stage_evidence"]):
                 if prior["from"] == "implementing":
@@ -278,6 +313,9 @@ def validate_execution(data, row):
                 if prior.get("review_mode") == "independent" and any(
                         prior.get(k, "").strip().casefold() == row[k].strip().casefold() for k in ("executor", "source")):
                     bad("INVALID_EVIDENCE", "独立审查和验收不能复用同一执行者或结果来源")
+                if (data.get("evidence_version", 0) >= 3 and prior.get("review_mode") == "independent"
+                        and prior.get("execution", {}).get("task_id", "").strip() == row["execution"]["task_id"].strip()):
+                    bad("INVALID_EVIDENCE", "独立审查和验收须使用不同的执行任务")
 
 
 def advance(args, data, request, scan, *, risk_escalation=False, reuse_changes=False):
@@ -341,6 +379,8 @@ def advance(args, data, request, scan, *, risk_escalation=False, reuse_changes=F
                "requirement_revision", "authorization_text", "authorization_scope", "project_requirements"}
     if data.get("evidence_version"):
         allowed.update(("acceptance_ids", "verification_goal"))
+    if data.get("evidence_version", 0) >= 3:
+        allowed.add("confirmation")
     if changes.keys() - allowed:
         bad("INVALID_INPUT", "Unsupported state changes")
     baseline, previous, new, current_untracked = scan
@@ -380,7 +420,7 @@ def advance(args, data, request, scan, *, risk_escalation=False, reuse_changes=F
             renewed and revision == data["requirement_revision"] + 1
             and auth.issubset(changes)):
         bad("IMMUTABLE_REVISION", "Requirement revision requires renewed authorization")
-    if changes.keys() & {"verification_goal", "acceptance_ids", "project_requirements"}:
+    if changes.keys() & {"verification_goal", "acceptance_ids", "project_requirements", "confirmation"}:
         if not renewed or not auth.issubset(changes) or revision != data["requirement_revision"] + 1:
             bad("AUTHORIZATION_IMMUTABLE", "变更验收范围须随需求版本重新授权")
         if data.get("evidence_version"):
@@ -388,6 +428,24 @@ def advance(args, data, request, scan, *, risk_escalation=False, reuse_changes=F
         if "project_requirements" in changes:
             from .verification import validate_requirements
             validate_requirements(changes["project_requirements"])
+    if data.get("evidence_version", 0) >= 3:
+        if renewed and auth.issubset(changes) and "confirmation" not in changes:
+            bad("CONFIRMATION_REQUIRED", "重授权须重新记录完整方案答复、业务决定和 DDL 选择")
+        confirmation = validate_confirmation({**data, **changes}, ready=target == "implementing")
+        if renewed and "confirmation" in changes:
+            history = [data["confirmation"]]
+            history.extend(row["prior_authorization"]["confirmation"] for row in data["stage_evidence"]
+                           if "prior_authorization" in row)
+            used_sources = {old["plan_source"].strip() for old in history}
+            used_sources.update(old["ddl"]["source"].strip() for old in history if old["ddl"]["mode"] != "none")
+            if confirmation["plan_source"].strip() in used_sources:
+                bad("CONFIRMATION_REQUIRED", "新需求版本须有新的完整方案答复来源，不能复用旧回复")
+            # 仅可原样沿用当前选择，不能把更早版本的答复换到当前目标上。
+            ddl = confirmation["ddl"]
+            previous_ddl = data["confirmation"]["ddl"]
+            if (ddl["mode"] != "none" and any(ddl[k] != previous_ddl.get(k) for k in ("mode", "target", "source"))
+                    and ddl["source"].strip() in used_sources):
+                bad("DDL_AUTHORIZATION_REQUIRED", "变更 DDL 选择须提供新的答复来源")
     old = data["status"]
     prior = None
     if old in RECONFIRM_STAGES and target == "awaiting_confirmation":
@@ -406,6 +464,8 @@ def advance(args, data, request, scan, *, risk_escalation=False, reuse_changes=F
             prior["project_requirements"] = data["project_requirements"]
         if data.get("evidence_version"):
             prior.update(verification_goal=data["verification_goal"], acceptance_ids=data["acceptance_ids"])
+        if "confirmation" in data:
+            prior["confirmation"] = data["confirmation"]
         data["authorization_time"] = timestamp()
         data.pop("pending_renewal", None)
     if (old, target) == ("implementing", "reviewing"):
@@ -441,6 +501,10 @@ def advance(args, data, request, scan, *, risk_escalation=False, reuse_changes=F
             saved["build"] = evidence["build"]
         if mode == "independent" and old in ("reviewing", "test_reviewing", "verifying"):
             saved.update(executor=evidence["executor"], source=evidence["source"])
+            if "execution" in evidence:
+                saved["execution"] = evidence["execution"]
+        if mode == "role_isolated" and "approval_record" in evidence:
+            saved["approval_record"] = evidence["approval_record"]
     if prior:
         data["stage_evidence"][-1]["prior_authorization"] = prior
     if (old, target) == ("implementing", "reviewing"):

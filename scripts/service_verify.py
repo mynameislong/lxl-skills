@@ -18,17 +18,16 @@ import time
 import uuid
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
 from pathlib import Path
 
 if __package__:
     from .lxl_checkpoint import deadlines, evidence, common, configuration
     from .lxl_checkpoint.process_tree import start_service, stop_service, run_managed
-    from .lxl_checkpoint.verification import evaluate_expected, json_equal, json_path as dot_lookup, validate_expected
+    from .lxl_checkpoint.verification import json_equal, json_path as dot_lookup
 else:
     from lxl_checkpoint import deadlines, evidence, common, configuration
     from lxl_checkpoint.process_tree import start_service, stop_service, run_managed
-    from lxl_checkpoint.verification import evaluate_expected, json_equal, json_path as dot_lookup, validate_expected
+    from lxl_checkpoint.verification import json_equal, json_path as dot_lookup
 
 SECRET_HEADERS = common.SECRET_HEADERS
 SENSITIVE_KEY_HINTS = common.SENSITIVE_KEY_HINTS
@@ -47,10 +46,6 @@ class VerifyError(Exception):
 
 def bad(code: str, message: str):
     raise VerifyError(code, message)
-
-
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def _collect_secret_headers(headers: dict | None) -> list[str]:
@@ -236,19 +231,20 @@ def _http_request(url: str, method: str = "GET", headers: dict | None = None,
         return 0, "", str(exc)
 
 
-def _decode_output(raw: bytes | None) -> str:
-    """按 utf-8 -> gbk 顺序容错解码子进程字节输出，避免 Windows 中文输出解码崩溃。"""
-    if not raw:
-        return ""
-    for enc in ("utf-8", "gbk"):
-        try:
-            return raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", errors="replace")
-
-
 DOTNET_ENV_KEYS = ("ASPNETCORE_ENVIRONMENT", "DOTNET_ENVIRONMENT")
+
+
+def _command_path(exe, cwd):
+    """预检、运行时判断和重试摘要使用同一入口路径。"""
+    path = Path(cwd) / exe
+    if path.is_file():
+        return path
+    if os.name == "nt" and not path.suffix:
+        app = path.with_suffix(".exe")
+        if app.is_file():
+            return app
+    found = shutil.which(exe)
+    return Path(found) if found else None
 
 
 def _service_environment(cmd, spec):
@@ -259,7 +255,23 @@ def _service_environment(cmd, spec):
         overrides = {}
     if not isinstance(overrides, dict):
         bad("INVALID_INPUT", "env 必须是对象")
-    dotnet = Path(cmd[0]).stem.lower() == "dotnet"
+    executable = Path(cmd[0]).stem.lower()
+    runtime = spec.get("runtime", "auto")
+    if runtime not in ("auto", "dotnet", "other"):
+        bad("INVALID_INPUT", "runtime 仅支持 auto、dotnet、other")
+    wrappers = {"powershell", "pwsh", "cmd", "bash", "sh", "zsh", "wsl"}
+    if executable in wrappers:
+        if runtime != "other" or re.search(r"\bdotnet(?:\.exe)?\b", " ".join(cmd[1:]), re.I):
+            bad("INVALID_INPUT", ".NET 服务须使用直接命令数组，拒绝 shell 包装；其他脚本显式 runtime=other")
+    if runtime == "auto" and executable not in {"dotnet", "python", "python3", "node", "java"}:
+        entry = Path(cmd[0])
+        if os.name == "nt" and entry.suffix.lower() != ".exe":
+            entry = _command_path(cmd[0], spec.get("cwd") or ".") or entry
+        if entry.suffix.lower() == ".exe":
+            bad("INVALID_INPUT", "应用 EXE 须显式声明 runtime=dotnet 或 other，以确定环境隔离")
+    if runtime == "other" and executable == "dotnet":
+        bad("INVALID_INPUT", "直接 dotnet 命令不能声明 runtime=other")
+    dotnet = runtime == "dotnet" or executable == "dotnet"
     if dotnet:
         inherit = spec.get("inherit_dotnet_env", False)
         if type(inherit) is not bool:
@@ -267,7 +279,7 @@ def _service_environment(cmd, spec):
         if not inherit:
             for key in DOTNET_ENV_KEYS:
                 env.pop(key, None)
-            if cmd[1:2] == ["run"]:
+            if executable == "dotnet" and cmd[1:2] == ["run"]:
                 end = cmd.index("--") if "--" in cmd else len(cmd)
                 if not any(arg.split("=", 1)[0] in ("--launch-profile", "-lp", "--no-launch-profile")
                            for arg in cmd[2:end]):
@@ -309,12 +321,12 @@ def _run_aux_cmd(cmd, cwd: str | None, *, env, timeout: float = 60.0,
         proc = run_managed(args, cwd=cwd, env=env, timeout=timeout)
     else:
         bad("INVALID_INPUT", "命令必须是非空数组或字符串")
-    stdout = _decode_output(proc.stdout)
+    stdout = common.decode_output_bytes(proc.stdout)
     result = {
         "exit_code": proc.returncode,
         "ok": proc.returncode == 0,
         "stdout": redact_text(stdout, redact_secrets)[-2000:],
-        "stderr": redact_text(_decode_output(proc.stderr), redact_secrets)[-2000:],
+        "stderr": redact_text(common.decode_output_bytes(proc.stderr), redact_secrets)[-2000:],
     }
     if capture_json:
         lines = stdout.strip().splitlines()
@@ -335,78 +347,96 @@ def _tail_file(path: Path, max_lines: int) -> str:
     return "\n".join(lines[-max_lines:])
 
 
+def _suite_api():
+    if __package__:
+        from . import http_suite
+    else:
+        import http_suite
+    return http_suite
+
+
 def normalize_case(case):
-    """统一校验顶层轻量用例（3.0.0 仅接受统一 expected.* 断言，移除旧式 expect_status / assert_* 字段）。"""
     if not isinstance(case, dict):
-        bad("INVALID_CASE", "用例必须是对象")
+        bad("INVALID_CASE", "Case must be an object")
+    case = dict(case)
     unsupported = set(case) & {"depends_on", "extract", "extract_secret", "cleanup_contract",
                                "run_if_passed", "run_if_extracted", "resolves_cleanup", "retry_cleanup"}
     if unsupported or case.get("mode") in ("dependent", "shared_fixture"):
-        bad("INVALID_CASE", f"顶层 cases 不支持依赖或提取 {sorted(unsupported)}，请使用 http_suite.payload.suite")
-    legacy = sorted(key for key in case if key == "expect_status" or key.startswith("assert_"))
-    if legacy:
-        bad("INVALID_CASE", f"3.0.0 已统一使用 expected.* 断言，请移除旧字段 {legacy}")
-    expected = case.get("expected")
-    if not isinstance(expected, dict):
-        bad("INVALID_CASE", "业务用例须声明 expected 对象；仅探活请使用 ready")
-    validate_expected(expected, case_id=str(case.get("id") or ""), on_error=lambda msg: bad("INVALID_CASE", msg))
+        bad("INVALID_CASE", "Dependent cases require http_suite")
+    if "timeout" in case:
+        if "timeout_seconds" in case and case["timeout_seconds"] != case["timeout"]:
+            bad("INVALID_CASE", "Conflicting timeout and timeout_seconds")
+        case["timeout_seconds"] = case.pop("timeout")
+    if "url" in case:
+        from urllib.parse import urlsplit, urlunsplit
+        if not isinstance(case["url"], str) or not case["url"].strip():
+            bad("INVALID_CASE", "url must be a non-empty HTTP(S) URL")
+        try:
+            url = urlsplit(case["url"])
+            if url.scheme not in ("http", "https") or not url.netloc or url.fragment:
+                raise ValueError("Invalid HTTP(S) URL")
+            prefix = ""
+            if "base_url" in case:
+                _validate_base_url(case["base_url"])
+                base = urlsplit(case["base_url"])
+                default_port = 443 if url.scheme == "https" else 80
+                if (base.scheme != url.scheme or base.hostname != url.hostname or base.query
+                        or base.username != url.username or base.password != url.password
+                        or (base.port if base.port is not None else default_port)
+                        != (url.port if url.port is not None else default_port)):
+                    raise ValueError("Conflicting url and base_url")
+                prefix = base.path.rstrip("/")
+                if url.path != prefix and not url.path.startswith(prefix + "/"):
+                    raise ValueError("Conflicting url and base_url")
+        except (TypeError, ValueError) as exc:
+            bad("INVALID_CASE", str(exc))
+        path = urlunsplit(("", "", url.path or "/", url.query, ""))
+        if "path" in case and (not isinstance(case["path"], str) or not case["path"].startswith("/")
+                               or prefix + case["path"] != path):
+            bad("INVALID_CASE", "Conflicting url and path")
+        case.update(path=path, base_url=urlunsplit((url.scheme, url.netloc, "", "", "")))
+    api = _suite_api()
+    try:
+        api.validate_case(case, set())
+        api.validate_request(case)
+    except api.SuiteError as exc:
+        raise VerifyError(exc.code, str(exc)) from exc
+    if api.template_refs([case["path"], case.get("headers"), case.get("body")]):
+        bad("INVALID_CASE", "Template references require http_suite")
     return case
 
 
 def _run_case(case: dict, base_url: str | None = None,
-              redact_secrets: list[str] | None = None) -> dict:
+              redact_secrets: list[str] | None = None, *, deadline=None) -> dict:
     case = normalize_case(case)
-    cid = str(case.get("id") or "case")
-    url = case.get("url")
-    if (not isinstance(url, str) or not url.strip()) and isinstance(case.get("path"), str):
-        effective_base = case.get("base_url") or base_url
-        if isinstance(effective_base, str) and effective_base.strip():
-            url = effective_base.rstrip("/") + case["path"]
-    if not isinstance(url, str) or not url.strip():
-        bad("INVALID_CASE", f"用例 {cid} 缺少 url（或 base_url + path）")
-    method = str(case.get("method") or "GET").upper()
-    headers = case.get("headers") or {}
-    case_secrets = list(redact_secrets or ()) + _collect_secret_headers(headers)
-    body = case.get("body")
-    timeout = float(case.get("timeout", case.get("timeout_seconds", 20.0)))
-    started = time.perf_counter()
-    status, text, err = _http_request(url, method=method, headers=headers, body=body, timeout=timeout)
-    elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+    api = _suite_api()
+    effective_base = case.get("base_url") or base_url
+    _validate_base_url(effective_base)
+    suite = dict(base_url=effective_base, redact=redact_secrets or [])
+    timeout = case.get("timeout_seconds", 15)
+    request_deadline = time.monotonic() + timeout + 5
+    row = api.run_case(api.curl_executable(), suite, case,
+                       min(request_deadline, deadline) if deadline is not None else request_deadline)
+    # 两条路径共用已脱敏的断言，轻路径只补充自己的展示字段。
+    secrets = list(redact_secrets or ()) + _collect_secret_headers(case.get("headers"))
+    row.update(id=case["id"], method=case["method"].upper(),
+               url=redact_text(effective_base.rstrip("/") + case["path"], secrets), passed=row["result"] == "passed",
+               name=redact_text(row["name"], secrets),
+               errors=[f"{x['name']} 不符: got={x.get('actual')!r} expect={x.get('expected')!r}"
+                       for x in row.get("checks", []) if not x["passed"]])
+    if row.get("result") == "failed" or case.get("include_body"):
+        row["body_preview"] = row.get("response", "")[:600]
+    return row
 
-    parsed = None
-    if text:
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError:
-            parsed = None
 
-    errors = []
-    if err:
-        errors.append(f"请求失败: {redact_text(err, case_secrets)}")
-    _, eval_errors = evaluate_expected(case["expected"], status, text, (parsed is not None, parsed))
-    errors.extend(eval_errors)
-
-    selected = {}
-    for dot_key in case.get("select") or []:
-        if parsed is not None:
-            found, actual_val = dot_lookup(parsed, dot_key)
-            selected[dot_key] = mask_value(actual_val, dot_key.split(".")[-1]) if found else "<MISSING>"
-
-    entry = {
-        "id": cid,
-        "acceptance_id": case.get("acceptance_id", cid),
-        "method": method,
-        "url": url,
-        "status": status,
-        "elapsed_ms": elapsed_ms,
-        "passed": len(errors) == 0,
-        "errors": [redact_text(e, case_secrets) for e in errors],
-    }
-    if selected:
-        entry["selected"] = selected
-    if errors or case.get("include_body"):
-        entry["body_preview"] = redact_text(text[:600], case_secrets)
-    return entry
+def _validate_base_url(value):
+    from urllib.parse import urlsplit
+    try:
+        parsed = urlsplit(value) if isinstance(value, str) else None
+        if parsed is None or parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.fragment:
+            raise ValueError("A valid HTTP(S) base_url is required")
+    except ValueError as exc:
+        bad("INVALID_CASE", str(exc))
 
 
 def suite_timeout(cfg):
@@ -569,7 +599,7 @@ def _preflight_command(cmd, cwd, label):
         bad("INVALID_INPUT", f"{label} 命令为空")
     exe = parts[0]
     name = Path(exe).stem.lower()
-    if name not in ("python", "python3") and not (Path(cwd) / exe).is_file() and not shutil.which(exe):
+    if name not in ("python", "python3") and not _command_path(exe, cwd):
         bad("COMMAND_NOT_FOUND", f"{label} 可执行文件不存在：{exe}")
     entry = None
     if name.startswith("python"):
@@ -649,16 +679,19 @@ def _run_recorded(args, spec, suite, task, project, bound):
         for name in ("cmd", "setup_cmd", "verify_cmd", "cleanup_cmd"):
             raw_cwd = spec.get("cwd") if name == "cmd" else spec.get(name.replace("_cmd", "_cwd"))
             directory = project / raw_cwd if raw_cwd else project
-            for part in _split_cmd(spec.get(name)):
-                if Path(part).suffix.lower() in (".py", ".ps1", ".sh", ".js", ".mjs", ".cjs", ".ts", ".dll", ".csproj"):
-                    files.append(directory / part)
+            for index, part in enumerate(_split_cmd(spec.get(name))):
+                path = directory / part
+                if index == 0 and (os.name == "nt" or path.suffix.lower() == ".exe"):
+                    path = _command_path(part, directory) or path
+                if path.suffix.lower() in (".py", ".ps1", ".sh", ".js", ".mjs", ".cjs", ".ts", ".dll", ".exe", ".csproj"):
+                    files.append(path)
         for path in files:
             try:
                 stat = path.stat()
                 inputs.append((str(path), stat.st_mtime_ns, stat.st_size))
             except OSError:
                 inputs.append((str(path), None, None))
-    execution = dict(id=uuid.uuid4().hex, at=utc_now(), input_digest=evidence.digest([spec, inputs]),
+    execution = dict(id=uuid.uuid4().hex, at=common.timestamp(), input_digest=evidence.digest([spec, inputs]),
                      retry_note=spec.get("retry_note", ""))
     result = None
     try:
@@ -701,6 +734,13 @@ def _run_spec(args, spec, profile_applied=None):
     if not isinstance(spec.get("cases", []), list):
         bad("INVALID_CASE", "cases 必须是数组")
     spec["cases"] = [normalize_case(case) for case in spec.get("cases", [])]
+    if len(spec["cases"]) > 5:
+        bad("INVALID_CASE", "More than five cases require http_suite")
+    ids = [case["id"] for case in spec["cases"]]
+    if len(ids) != len(set(ids)):
+        bad("INVALID_CASE", "Case ids must be unique")
+    if spec.get("transport", "curl") != "curl":
+        bad("INVALID_INPUT", "transport only supports curl")
     cmd = spec.get("cmd")
     if not isinstance(cmd, list) or not cmd:
         bad("INVALID_INPUT", "run 需要非空数组 cmd")
@@ -723,6 +763,10 @@ def _run_spec(args, spec, profile_applied=None):
         bad("INVALID_INPUT", "run 至少需要声明一个监听端口 ports")
     ready = spec.get("ready") or {}
     tcp_port = int(ready.get("tcp_port", ports[0]))
+    for case in spec["cases"]:
+        _validate_base_url(case.get("base_url") or spec.get("base_url") or f"http://127.0.0.1:{tcp_port}")
+    if spec["cases"]:
+        _suite_api().curl_executable()
     tcp_timeout = float(ready.get("tcp_timeout", 30.0))
     http_url = ready.get("http_url")
     http_method = str(ready.get("http_method", "GET"))
@@ -879,6 +923,8 @@ def _run_spec(args, spec, profile_applied=None):
         "cleanup_scope": spec["_cleanup_scope"],
         "process": {
             "cmd": cmd,
+            "runtime": "dotnet" if dotnet_env is not None else "other",
+            "dotnet_environment": dotnet_env,
             "cwd": cwd,
             "ports": ports,
             "started_at": None,
@@ -916,7 +962,7 @@ def _run_spec(args, spec, profile_applied=None):
                 "stderr": err_fh,
             }
             t0 = time.perf_counter()
-            result["process"]["started_at"] = utc_now()
+            result["process"]["started_at"] = common.timestamp()
             proc = start_service(cmd, **popen_kwargs)
             result["process"]["pid"] = proc.pid
             if diagnostics:
@@ -993,8 +1039,8 @@ def _run_spec(args, spec, profile_applied=None):
                     if diagnostics:
                         cases_started = time.perf_counter()
                     for case in spec.get("cases") or []:
-                        case = dict(case, timeout=remaining(case.get("timeout", case.get("timeout_seconds", 20))))
-                        cres = _run_case(case, base_url=default_base_url, redact_secrets=redact_secrets)
+                        remaining(1)
+                        cres = _run_case(case, base_url=default_base_url, redact_secrets=redact_secrets, deadline=end)
                         result["cases"].append(cres)
                         if not cres["passed"]:
                             result["failures"].append(f"case[{cres['id']}]: {'; '.join(cres['errors'])}")
@@ -1024,14 +1070,14 @@ def _run_spec(args, spec, profile_applied=None):
                             env=aux_env,
                             timeout=outer_timeout,
                         )
-                        decoded_out = _decode_output(sproc.stdout)
+                        decoded_out = common.decode_output_bytes(sproc.stdout)
                         try:
                             sjson = json.loads(decoded_out)
                         except json.JSONDecodeError:
                             sjson = {
                                 "ok": False,
                                 "raw_stdout": redact_text(decoded_out[-1000:], redact_secrets),
-                                "raw_stderr": redact_text(_decode_output(sproc.stderr)[-1000:], redact_secrets),
+                                "raw_stderr": redact_text(common.decode_output_bytes(sproc.stderr)[-1000:], redact_secrets),
                             }
                         result["http_suite"] = sjson
                         if sproc.returncode != 0 or not sjson.get("ok") or (
@@ -1220,9 +1266,19 @@ def op_template(args):
                 "查询型 POST 探活须显式设置 ready.http_method='POST' 与 ready.mode='read_only'",
                 "config_source 须相对 http_suite.root（多项目仓库写 <HostDir>/appsettings.json）",
                 "只读预检回看响应结构用顶层 cases 配 include_body=true，勿用正式 task_id 跑临时 http_suite",
+                'text_contains、text_not_contains、not_null 均为数组（元素须为非空字符串），如 ["ok"]，不能传单个字符串',
+                "run 结果已自动缓存，finish 复用摘要；非 HTTP 必验项（含 AC-CLEANUP）仍需按实际验收编号补交 business_checks",
+                "temporary_files 仅登记已存在且不再变化的本任务文件；无需另存 run-result.json/run-error.txt 或重复读结果",
                 "含写用例且无 HTTP 物理删除接口时，配置外层 cleanup_cmd（末行输出 JSON {\"remaining\":0}）即可托管嵌套 http_suite 清理",
                 "纯 HTTP 清理除 RESTful GET 回查外，也支持 body 传 {{case.id}} 与 cleanup_contract.verify_method='POST' + verify_body",
             ],
+            "checkpoint_examples": {
+                "build": {"command": "<本轮实际构建命令>", "exit_code": 0, "errors": 0},
+                "business_check": {"acceptance_id": "<非 HTTP 必验编号，如 AC-CLEANUP>",
+                                   "expected": "<已确认预期>", "actual": "<已有实测结果>",
+                                   "source": "<实测出处>", "passed": True},
+                "note": "仅以真实结果替换占位符；build 不接受 warnings 等额外字段，项目警告要求使用 project_checks",
+            },
         }
         if getattr(args, "scenario", None) == "write-read":
             spec = result["template"]
@@ -1238,11 +1294,11 @@ def op_template(args):
                      method="GET", path="/api/items/{{create.id}}", depends_on=["create"],
                      expected={"status": 200, "json_equals": {"data.code": "<本任务唯一编号>"}}),
             ]
-            result["notes"].insert(0, "按已确认场景替换占位符和断言。同一编号的查询也要明确 depends_on。")
+            result["notes"].insert(0, "按已确认场景替换占位符和断言；depends_on 仅表达实际数据依赖，独立记录不串链，写入仍串行。")
             result["acceptance_matrix"] = {
                 "write": ["写入后查询回显", "未传字段", "显式空值", "已确认的长度上下界", "旧能力回归"],
                 "query": ["精确命中", "子串命中（需求要求时）", "不命中", "原有筛选排序分页"],
-                "note": "仅采用适用且已确认的语义；未确认的空值或长度口径先核对，不为测试修改业务",
+                "note": "按适用项合并并复用夹具；长度上限 N 验 N/N+1，核实省略与显式空值；不为测试修改业务语义",
             }
         return result
     if getattr(args, "scenario", None) == "write-read":
@@ -1264,10 +1320,13 @@ def op_template(args):
             "cases": [
                 {
                     "id": "sort_asc",
+                    "acceptance_id": "AC-01",
+                    "name": "按编号升序查询",
                     "mode": "read_only",
                     "method": "POST",
                     "path": "/api/items",
                     "include_body": True,
+                    "headers": {"Content-Type": "application/json"},
                     "body": {"pageIndex": 1, "pageSize": 10, "sortOrder": 1},
                     "expected": {
                         "status": 200,

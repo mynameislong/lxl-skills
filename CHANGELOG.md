@@ -4,6 +4,7 @@
 
 | 版本 | 改动 |
 | --- | --- |
+| 3.1.0 | 统一原生提问卡的题面、短标题和说明。优先分层显示，单段选项保留点击与完整说明。同一规则组合提问，独立题同卡，冲突项分开确认。新增结构化业务决定、完整方案与单独目标库 DDL 授权门禁，裸 3B 仅确认一题；高风险凭证绑定真实执行标识、需求和变更摘要。轻重 HTTP 共用预检、curl 与断言报告，规范调用 strict-exit；支持 UTF-8 文件输入及 EXE 运行时声明。默认安装稳定副本，Codex 只保留一个入口，Doctor 检出多余入口，默认同步备份移出同源旧副本；新增四宿主 24 场景发布记录检查，真实宿主未跑不标通过。 |
 | 3.0.1 | .NET 服务验收默认隔离宿主环境和隐式启动配置，可用 `inherit_dotnet_env` 恢复继承。生成画像时按同一启动配置匹配本机监听地址、协议与端口。修复 Git Bash 安装目录传参和 Antigravity 自动识别，补齐 Windows 目录联接检查。 |
 | 3.0.0 | 三阶段架构重构：新增 `service_verify.py run --profile` 未过期画像自动注入与验收证据自动落盘，`checkpoint.py finish`/`finish-test` 支持免手抄自动衔接本地实测结果；嵌套验收报告改为状态归口 JSON + 外层确认后一次性单向渲染 Markdown，交付停止正则反解析 MD 并收敛旧版本兼容表；彻底统一 L1/L2 HTTP 用例 Schema 到共享 `expected` 断言引擎，移除 `expect_status`/`assert_*` 旧字段并清理历史残留证据。 |
 | 2.8.2 | 打通 `service_verify.py` 外层 `cleanup_cmd` 与嵌套 `http_suite.py` 外部清理托管（保留零残留与 `service_passed` 交付门禁），`http_suite.py` 新增 POST JSON Body 清理与 `verify_method: "POST"` 回查支持并增强 `template --mode l2` 与校验报错指引；细化 DDL 定级（向后兼容新增可空列走 `L2-normal`）；厘清独立 Verifier 禁调 `finish-test` 边界并将 Windows 原生工具纪律下沉至子代理规范。 |

@@ -7,16 +7,15 @@ import hashlib
 import json
 import os
 import re
-import socket
 import sys
 import time
 import uuid
 from pathlib import Path
 
 if __package__:
-    from .lxl_checkpoint import common, delivery, evolve, flow, manifest, profile, verification, evidence as audit
+    from .lxl_checkpoint import common, delivery, evolve, flow, interaction, manifest, profile, verification, evidence as audit
 else:
-    from lxl_checkpoint import common, delivery, evolve, flow, manifest, profile, verification, evidence as audit
+    from lxl_checkpoint import common, delivery, evolve, flow, interaction, manifest, profile, verification, evidence as audit
 
 # 保留宿主与自测使用的公共入口。
 StateError = common.StateError
@@ -27,6 +26,7 @@ check_cleanup = delivery.check_cleanup
 transition_allowed = flow.transition_allowed
 
 V = 3
+INPUT_PATH = None
 REQ = {"state_version", "task_id", "status", "route", "project_root", "scan_root",
        "baseline_type", "branch", "baseline_head", "baseline_dirty_files",
        "untracked_files", "manifest_meta", "requirement_revision", "planned_files", "changed_files",
@@ -58,7 +58,7 @@ def validate_baseline_acknowledgements(value):
         common.time_ok(row["confirmed_at"], "baseline_acknowledgements.confirmed_at")
 
 
-def validate(data, project, folder, verify_sidecars=True):
+def validate(data, project, verify_sidecars=True):
     if not isinstance(data, dict) or REQ - data.keys():
         bad("INVALID_STATE", "Required state fields are missing")
     common.controls(data)
@@ -91,14 +91,11 @@ def validate(data, project, folder, verify_sidecars=True):
     manifests = data["manifest_meta"]
     if not isinstance(manifests, dict) or set(manifests) != {"baseline", "current"}:
         bad("INVALID_MANIFEST_META", "manifest_meta requires baseline and current")
-    manifest.manifest_meta(manifests["baseline"], data["task_id"], "baseline")
-    manifest.manifest_meta(manifests["current"], data["task_id"], "current")
+    manifest.manifest_meta(manifests["baseline"], "baseline")
+    manifest.manifest_meta(manifests["current"], "current")
     if verify_sidecars:
-        sidecar_cache = {}
-        manifest.verify_manifest_file(folder, manifests["baseline"], data["task_id"], "baseline",
-                             cache=sidecar_cache)
-        manifest.verify_manifest_file(folder, manifests["current"], data["task_id"], "current",
-                             cache=sidecar_cache)
+        manifest.verify_manifest_file(manifests["baseline"], "baseline")
+        manifest.verify_manifest_file(manifests["current"], "current")
     if type(data["requirement_revision"]) is not int or data["requirement_revision"] < 1:
         bad("INVALID_STATE", "Invalid requirement_revision")
     if not (data["test_code_changed"] is True or data["test_code_changed"] is False
@@ -108,7 +105,12 @@ def validate(data, project, folder, verify_sidecars=True):
     if "verification_goal" in data and data["verification_goal"] not in ("business", "probe", "artifact"):
         bad("INVALID_STATE", "验收目标仅支持 business、probe、artifact")
     if data.get("evidence_version"):
+        if type(data["evidence_version"]) is not int or not 1 <= data["evidence_version"] <= 3:
+            bad("UNSUPPORTED_VERSION", "不支持的 evidence_version")
         flow.validate_goal(data)
+    if data.get("evidence_version", 0) >= 3:
+        interaction.validate_confirmation(data, ready=data["status"] in (
+            "implementing", "reviewing", "test_preparation", "test_reviewing", "verifying", "completed"))
     verification.validate_requirements(data.get("project_requirements", []))
     if "cancel_cleanup" in data:
         cleanup = data["cancel_cleanup"]
@@ -156,6 +158,10 @@ def validate(data, project, folder, verify_sidecars=True):
         for item in row["basis"]:
             common.relative(item)
         common.time_ok(row.get("at"), "stage_evidence.at")
+        if data.get("evidence_version", 0) >= 3 and row["result"] == "passed":
+            flow.validate_execution({**data, "status": row["from"],
+                "requirement_revision": row["requirement_revision"], "stage_evidence": rows[:index],
+                "manifest_meta": {"current": {"sha256": row["manifest_sha256"]}}}, row)
     last = rows[-1]
     if last["to"] != data["status"] or last["requirement_revision"] != data["requirement_revision"]:
         bad("INVALID_STATE", "Latest evidence does not match state")
@@ -171,7 +177,7 @@ def validate(data, project, folder, verify_sidecars=True):
     flow.history_ok(data)
 
 
-def parse(raw: bytes, task, project, folder, verify_sidecars=True):
+def parse(raw: bytes, task, project, verify_sidecars=True):
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -184,7 +190,7 @@ def parse(raw: bytes, task, project, folder, verify_sidecars=True):
     if legacy:
         bad("UNSUPPORTED_VERSION", f"Unsupported state version: {legacy.group(1)}")
     data = common.loads(header)
-    validate(data, project, folder, verify_sidecars=verify_sidecars)
+    validate(data, project, verify_sidecars=verify_sidecars)
     if data["task_id"] != task:
         bad("TASK_ID_MISMATCH", "Filename and task_id differ")
     return data, "v3", text[match.end():]
@@ -199,8 +205,7 @@ def snapshot(path: Path, task, project, verify_sidecars=True):
         bad("NOT_FOUND", "Task state was not found")
     except OSError as exc:
         bad("STATE_READ_FAILED", str(exc))
-    return (*parse(raw, task, project, path.parent,
-                   verify_sidecars=verify_sidecars), raw)
+    return (*parse(raw, task, project, verify_sidecars=verify_sidecars), raw)
 
 
 def read_state(path, task, project, verify_sidecars=True):
@@ -226,7 +231,7 @@ def save(path: Path, data, body, project):
         written = temp.read_bytes()
         if written != raw:
             bad("TEMP_WRITE_MISMATCH", "Temporary bytes differ")
-        parse(written, data["task_id"], project, path.parent, verify_sidecars=False)
+        parse(written, data["task_id"], project, verify_sidecars=False)
         os.replace(temp, path)
         if path.read_bytes() != raw:
             bad("POST_WRITE_MISMATCH", "Saved bytes differ after replacement")
@@ -246,7 +251,7 @@ def summary(data, digest):
     manifests = data["manifest_meta"]
     return {
         "kind": "v3",
-        **{k: data[k] for k in ("verification_goal", "acceptance_ids", "project_requirements", "cancel_cleanup", "l1_files") if k in data},
+        **{k: data[k] for k in ("verification_goal", "acceptance_ids", "project_requirements", "cancel_cleanup", "l1_files", "confirmation", "evidence_version") if k in data},
         "task_id": data["task_id"],
         "state_version": V,
         "generation": data["generation"],
@@ -266,11 +271,19 @@ def summary(data, digest):
 
 
 def input_json(empty=False):
-    raw = sys.stdin.buffer.read()
+    if INPUT_PATH and INPUT_PATH != "-":
+        try:
+            raw = Path(INPUT_PATH).read_bytes()
+            text = raw.decode("utf-8-sig")
+        except (OSError, UnicodeError) as exc:
+            bad("INVALID_INPUT_FILE", f"须使用可读 UTF-8 JSON 文件：{exc}")
+    else:
+        raw = sys.stdin.buffer.read()
+        text = None
     if empty and not raw.strip():
         return {}
     try:
-        value = common.loads(common.decode_stdin_bytes(raw))
+        value = common.loads(text if text is not None else common.decode_stdin_bytes(raw))
     except UnicodeDecodeError as exc:
         bad("INVALID_UTF8", str(exc))
     if not isinstance(value, dict):
@@ -460,7 +473,9 @@ def op_init(args):
         flow.validate_authorization_scope(generated["authorization_scope"])
         if not generated["authorization_scope"].get("files"):
             bad("INVALID_INPUT", "请提供授权文件范围")
-        generated.update(evidence_version=2, acceptance_ids=data.get("acceptance_ids", []),
+        generated["confirmation"] = data.get("confirmation")
+        interaction.validate_confirmation(generated)
+        generated.update(evidence_version=3, acceptance_ids=data.get("acceptance_ids", []),
                          compact=True, delivery_id=uuid.uuid4().hex)
     with lock(folder, task):
         if path.exists() or path.is_symlink():
@@ -543,7 +558,7 @@ def op_ack_baseline_deletion(args):
         if ack_path not in data["untracked_files"] or ack_path not in data["baseline_dirty_files"]:
             bad("BASELINE_NOT_USER_OWNED",
                 "Only a pre-existing untracked file can be acknowledged")
-        baseline, current = manifest.load_manifests(folder, data)
+        baseline, current = manifest.load_manifests(data)
         if ack_path not in baseline or ack_path not in current:
             bad("BASELINE_PATH_NOT_FOUND", "Path is not in the task baseline")
         if not flow.authorization_violations([ack_path], data["authorization_scope"]):
@@ -627,12 +642,12 @@ def op_transition(args):
                 bad("UNSAFE_PATH", "交付目录必须是普通目录")
             reports.mkdir(exist_ok=True)
             with common.report_guard(reports, args.task_id, reports / (args.task_id + ".md")):
-                manifest.load_manifests(folder, data)
+                manifest.load_manifests(data)
                 settle_cancel(project, data, request)
                 return summary(data, save(path, data, body, project))
         if args.operation == "transition" and request.get("next_status") in ("blocked", "cancelled"):
             # 暂停和取消保留上次可信快照，避免把外部变化当成已审查内容。
-            baseline, previous = manifest.load_manifests(folder, data)
+            baseline, previous = manifest.load_manifests(data)
             scan = baseline, previous, previous, data["untracked_files"]
         else:
             scan = manifest.refresh_current_manifest(project, folder, data)
@@ -759,6 +774,8 @@ def op_check(args):
     decision_ready = time.perf_counter() if diagnostics else None
     result = {
         **summary(data, digest),
+        "current_manifest_sha256": (manifest.manifest_digest(current) if difference
+                                    else data["manifest_meta"]["current"]["sha256"]),
         "manifest_matches_checkpoint": not actionable_difference,
         "changed_since_checkpoint": actionable_difference,
         "acknowledged_since_checkpoint": acknowledged_difference,
@@ -799,12 +816,12 @@ atomic_save = save
 
 
 def parse_state_bytes(raw, task, project):
-    folder = common.directory(project)
-    data, kind, body = parse(raw, task, project, folder)
+    data, kind, body = parse(raw, task, project)
     return ((data, body), kind)
 
 
 def main():
+    global INPUT_PATH
     if sys.version_info < (3, 11):
         bad("PYTHON_VERSION", "Python 3.11 or newer is required")
     parser = argparse.ArgumentParser(
@@ -827,16 +844,20 @@ def main():
     )
     parser.add_argument("operation", choices=(
         "start", "review", "finish", "finish-test", "status", "init", "transition", "check",
-        "ack-baseline-deletion", "settle-cancel", "profile", "evolve"))
-    parser.add_argument("--root", required=True)
+        "ack-baseline-deletion", "settle-cancel", "profile", "evolve", "reply"))
+    parser.add_argument("--root")
+    parser.add_argument("--input", default="-", help="UTF-8 JSON 文件，或 - 从 stdin 读取；Windows 优先文件输入")
     parser.add_argument("--task-id")
     parser.add_argument("--full-rules", action="store_true")
     parser.add_argument("--diagnostics", action="store_true", help="附加命令耗时；check 另含只读影子检测与阶段耗时，不改变判定")
     parser.add_argument("--write", action="store_true", help="profile 授权后写入项目画像")
     args = parser.parse_args()
+    INPUT_PATH = args.input
+    if args.operation != "reply" and not args.root:
+        bad("INVALID_INPUT", "--root is required")
     if args.write and args.operation != "profile":
         bad("INVALID_INPUT", "--write 仅用于 profile")
-    if args.operation not in ("init", "start", "status", "profile", "evolve") and not args.task_id:
+    if args.operation not in ("init", "start", "status", "profile", "evolve", "reply") and not args.task_id:
         bad("INVALID_INPUT", "--task-id is required")
     operation_started = time.perf_counter() if args.diagnostics else None
     result = {
@@ -852,6 +873,7 @@ def main():
         "ack-baseline-deletion": op_ack_baseline_deletion,
         "profile": op_profile,
         "evolve": op_evolve,
+        "reply": lambda _: interaction.parse_reply(input_json()),
     }[args.operation](args)
     if args.operation in ("finish", "finish-test") and result["status"] == "completed":
         common.remove_empty(common.root(args.root) / ".lxl-skills" / "state")

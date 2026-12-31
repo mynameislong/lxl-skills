@@ -12,22 +12,25 @@ EXPECTED_KEYS = frozenset({
 def validate_expected(expected, *, case_id="", allow_exit_code=False, on_error=None):
     """统一校验 L1/L2 HTTP 用例的 expected 断言结构。"""
     def fail(message):
+        if case_id:
+            message = f"cases[{case_id}]: {message}"
         if on_error:
             on_error(message)
         raise ValueError(message)
 
     allowed = EXPECTED_KEYS | ({"exit_code"} if allow_exit_code else set())
     if not isinstance(expected, dict) or expected.keys() - allowed:
-        unknown = sorted(expected.keys() - allowed) if isinstance(expected, dict) else []
-        fail(f"预期含未知断言 {unknown}")
+        if not isinstance(expected, dict):
+            fail("expected 须为对象")
+        unknown = sorted(str(key) for key in expected.keys() - allowed)
+        fail(f"expected 含未知断言 {unknown}")
     if "exit_code" in expected and type(expected["exit_code"]) is not int:
         fail("expected.exit_code 须为整数")
     statuses = expected.get("status")
     if not isinstance(statuses, list):
         statuses = [statuses]
     if not statuses or any(type(code) is not int or not 100 <= code <= 599 for code in statuses):
-        prefix = f"{case_id} 的 " if case_id else ""
-        fail(f"{prefix}expected.status 须为 100～599 的整数或非空整数列表")
+        fail("expected.status 须为 100～599 的整数或非空整数列表")
     texts = expected.get("text_contains", [])
     not_texts = expected.get("text_not_contains", [])
     not_null = expected.get("not_null", [])
@@ -39,13 +42,24 @@ def validate_expected(expected, *, case_id="", allow_exit_code=False, on_error=N
             or not isinstance(not_null, list) or any(not isinstance(t, str) or not t.strip() for t in not_null)
             or not isinstance(fields, dict) or not isinstance(lists, dict) or not isinstance(lengths, dict)
             or any(not isinstance(key, str) or not key.strip() for key in (*fields, *lists, *lengths))):
-        fail("请检查业务断言的字段和内容")
+        # 成功路径沿用原校验；失败时定位具体字段且不回显原始值。
+        for name, value in (("text_contains", texts), ("text_not_contains", not_texts), ("not_null", not_null)):
+            if not isinstance(value, list):
+                fail(f'expected.{name} 须为数组，元素须为非空字符串；实际类型 {type(value).__name__}；示例 ["ok"]')
+            for index, item in enumerate(value):
+                if not isinstance(item, str) or not item.strip():
+                    fail(f"expected.{name}[{index}] 须为非空字符串；实际类型 {type(item).__name__}")
+        for name, value in (("json_equals", fields), ("lists", lists), ("lengths", lengths)):
+            if not isinstance(value, dict):
+                fail(f"expected.{name} 须为对象；实际类型 {type(value).__name__}")
+            if any(not isinstance(key, str) or not key.strip() for key in value):
+                fail(f"expected.{name} 的字段路径须为非空字符串")
     for rule in lists.values():
         if (not isinstance(rule, dict) or not rule or rule.keys() - {"count", "all", "unique"}
                 or ("count" in rule and (type(rule["count"]) is not int or rule["count"] < 0))
                 or ("all" in rule and (not isinstance(rule["all"], dict) or not rule["all"]))
                 or ("unique" in rule and (not isinstance(rule["unique"], str) or not rule["unique"].strip()))):
-            fail("列表断言需要有效的 count、all 或 unique")
+            fail("expected.lists 的列表断言需要有效的 count、all 或 unique")
     for rule in lengths.values():
         if type(rule) is int and rule >= 0:
             continue
@@ -68,8 +82,7 @@ def validate_expected(expected, *, case_id="", allow_exit_code=False, on_error=N
         if expected["empty_body"] is not True or type(expected.get("status")) is not int or has_assertions:
             fail("空响应契约需要明确状态码和 empty_body=true")
     elif not has_assertions:
-        prefix = f"{case_id} " if case_id else "业务用例"
-        fail(f"{prefix}缺少业务断言")
+        fail("expected 缺少业务断言")
 
 
 def evaluate_expected(expected, status, body, parsed_body=None):
@@ -135,14 +148,15 @@ def evaluate_expected(expected, status, body, parsed_body=None):
         if order is not None:
             for rule in (order if isinstance(order, list) else [order]):
                 list_key, field_key, expected_seq = rule["list"], rule.get("field"), rule["expected"]
+                name = f"order {list_key}({field_key or 'item'})"
                 found, arr = json_path(parsed, list_key) if parse_ok else (False, None)
                 if not found or not isinstance(arr, list):
-                    checks.append({"name": f"order {list_key}", "expected": expected_seq, "actual": "缺失或非数组", "passed": False})
+                    checks.append({"name": name, "expected": expected_seq, "actual": "缺失或非数组", "passed": False})
                     errors.append(f"顺序校验目标 {list_key} 缺失或非数组")
                     continue
                 actual_seq = [json_path(item, field_key)[1] if field_key else item for item in arr]
                 ok = json_equal(actual_seq, expected_seq)
-                checks.append({"name": f"order {list_key}({field_key or 'item'})", "expected": expected_seq, "actual": actual_seq, "passed": ok})
+                checks.append({"name": name, "expected": expected_seq, "actual": actual_seq, "passed": ok})
                 if not ok:
                     errors.append(f"顺序 {list_key}({field_key or 'item'}) 不符: got={actual_seq!r} expect={expected_seq!r}")
         for expr in expected.get("not_null", []):
@@ -267,3 +281,51 @@ def check_requirements(required, checks):
         rendered.append(f"- {rule['id']} · 规则 {rule['source']} · {rule['method']} · "
                         f"预期 {rule['expected']} · 实测 {row['actual']} · 证据 {row['source']}")
     return rendered
+
+
+def render_case_details(lines, item):
+    if "saved" in item:
+        lines.extend([item["saved"], ""])
+        return
+    lines.extend([
+        f"<details><summary>{item['case_id']} {item['name']} · {item['result']}</summary>",
+        "",
+        f"- 验收标准：`{item['acceptance_id']}`",
+        f"- 结果：**{item['result']}**",
+    ])
+    if "pending" in item:
+        lines.append(f"- 待核实编号：{item['pending']}")
+    if "resolved" in item:
+        lines.append(f"- 已核实零残留：{item['resolved']}")
+    if item["result"] == "skipped":
+        lines.extend([f"- 原因：{item['reason']}", "", "</details>", ""])
+        return
+    lines.extend([
+        f"- 执行方式：`{item.get('mode', '')}`，传输：{item.get('transport', '未确认')}",
+        f"- HTTP 状态码：`{item['status'] if item['status'] is not None else '未取得'}`",
+        f"- 耗时：{item.get('elapsed_ms', 0)} ms",
+        "",
+        "请求示例：",
+        "",
+        "```text",
+        item.get("command", ""),
+        "```",
+    ])
+    if item.get("request_body"):
+        lines.extend(["", "请求体：", "", "```text", item["request_body"], "```"])
+    lines.extend([
+        "",
+        "返回结果：",
+        "",
+        "```text",
+        item.get("response", ""),
+        "```",
+        "",
+        "断言：",
+        "",
+    ])
+    for check in item.get("checks", []):
+        lines.append(
+            f"- {check['name']}：预期 `{check['expected']}`，实际 `{check['actual']}`，"
+            f"{'通过' if check['passed'] else '失败'}")
+    lines.extend(["", "</details>", ""])

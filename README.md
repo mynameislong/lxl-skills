@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/mynameislong/lxl-skills/actions/workflows/ci.yml/badge.svg)](https://github.com/mynameislong/lxl-skills/actions/workflows/ci.yml)
 
-面向 **Codex**、**Claude Code** 的中文开发闭环技能（Windows 安装器另支持 **Antigravity** 同步）：只读调研 → 方案确认 → 授权实施 → 审查与真实验收 → 自动清理交付。主要面向 **.NET / PostgreSQL / Windows** 业务项目；其他技术栈可复用流程与验收工具，规范部分需自行裁剪。
+面向 **Claude Code**、**Codex**、**Antigravity** 和 **T3 Code**（使用当前 Provider 的技能入口）的中文开发闭环技能：只读调研 → 方案确认 → 授权实施 → 审查与真实验收 → 自动清理交付。主要面向 **.NET / PostgreSQL / Windows** 业务项目；其他技术栈可复用流程与验收工具，规范部分需自行裁剪。
 
 [使用手册](USAGE.md) · [技能规则](SKILL.md) · [更新记录](CHANGELOG.md) · [示例走查](examples/order-filter-walkthrough.md) · [MIT 许可](LICENSE)
 
@@ -33,7 +33,7 @@
 
 ## 快速开始
 
-> 依赖：**Codex** 或 **Claude Code**（Windows 另支持 Antigravity 同步）、**Python 3.11+**、**curl**，以及目标项目自身的构建运行环境。
+> 依赖：上述任一宿主、**Python 3.11+**、**curl**，以及目标项目自身的构建运行环境。
 
 ### 1. 安装
 
@@ -49,7 +49,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Doctor
 ```
 
-Windows 安装器还会自动纳管已存在的 Antigravity 技能目录（`~/.gemini/config/skills`），同步/体检/卸载统一处理；自定义目录用 `-AntigravityDir <路径>`。macOS/Linux 安装器暂不支持 Antigravity。
+未指定目录时，安装器处理 Claude、Codex 和已检测到的 Antigravity 目录（`~/.gemini/config/skills`）。Codex 只保留一个入口，默认使用 `~/.agents/skills`，设置了 `CODEX_HOME` 时使用其 `skills` 目录。若 Doctor 提示多余入口，用不带目录参数的 `-Sync`（Bash 用 `--sync`）将同源旧副本移入备份。显式指定目录时只处理所选入口。默认安装稳定副本，开发链接须显式启用；T3 使用当前 Provider 的技能入口。文件与脚本校验不等于宿主行为验收，发布检查见[四宿主发布行为验收](references/release-validation.md)。
 
 **macOS / Linux（Bash）**
 
