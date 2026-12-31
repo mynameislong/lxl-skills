@@ -69,7 +69,7 @@ def validate(data, project, verify_sidecars=True):
             or data["route"] not in ("L1", "L2")):
         bad("INVALID_STATE", "Invalid task identity or stage")
     try:
-        if Path(data["project_root"]).resolve(strict=True) != project:
+        if Path(data["project_root"]).resolve(strict=True) != Path(project).resolve():
             bad("PROJECT_MISMATCH", "State belongs to another project")
         if manifest.normalize_scan_root(project, data["scan_root"]) != data["scan_root"]:
             bad("INVALID_STATE", "scan_root is not normalized")

@@ -43,9 +43,10 @@ def fixture_request(root, payload, task=None):
     if needs_execution and task and (Path(root) / ".lxl-skills/state" / (task + ".md")).exists():
         import checkpoint as cp
         from lxl_checkpoint import manifest
-        path = Path(root) / ".lxl-skills/state" / (task + ".md")
-        data = cp.parse_state_bytes(path.read_bytes(), task, Path(root))[0][0]
-        _, _, current, _ = manifest.refresh_current_manifest(Path(root), Path(root) / ".lxl-skills", data)
+        root = Path(root).resolve()
+        path = root / ".lxl-skills/state" / (task + ".md")
+        data = cp.parse_state_bytes(path.read_bytes(), task, root)[0][0]
+        _, _, current, _ = manifest.refresh_current_manifest(root, root / ".lxl-skills", data)
         digest = manifest.inline_manifest(current)["sha256"]
         evidence = payload.get("evidence", {})
         rows = [evidence] if "completed_stage" in evidence else evidence.values()
