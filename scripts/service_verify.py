@@ -1271,6 +1271,8 @@ def op_template(args):
                 "temporary_files 仅登记已存在且不再变化的本任务文件；无需另存 run-result.json/run-error.txt 或重复读结果",
                 "含写用例且无 HTTP 物理删除接口时，配置外层 cleanup_cmd（末行输出 JSON {\"remaining\":0}）即可托管嵌套 http_suite 清理",
                 "纯 HTTP 清理除 RESTful GET 回查外，也支持 body 传 {{case.id}} 与 cleanup_contract.verify_method='POST' + verify_body",
+                "跨服务取 Token 在 http_suite.payload.suite.auth 配独立 url 与 ${ENV:VAR}，用例以 {{auth.<var>}} 引用；setup_cmd 退出即回收子进程，不可拉起常驻后台代理",
+                "仅修正上轮 failed 用例请求输入且不改 expected 断言时，可加 fixture_fix_reason 同版本全量重跑并自动留痕",
             ],
             "checkpoint_examples": {
                 "build": {"command": "<本轮实际构建命令>", "exit_code": 0, "errors": 0},

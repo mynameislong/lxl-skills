@@ -9,7 +9,7 @@
   - **轻路径（`L2-normal` ≤5 个独立用例，不含 `depends_on`/`extract`）**：传顶层 `root`、`task_id`、`cases`（带 `acceptance_id` + `expected`）和外层 `cleanup_cmd`，无需嵌套 `http_suite`；`checkpoint.py finish` 自动衔接缓存并渲染 `## 测试结果`。
   - **重路径（需跨用例 `extract`/`{{case.id}}` 或大批量报告）**：在 `service_verify.py run` 内配置 `http_suite`；服务已在运行时直接调 `python scripts/http_suite.py --root <项目> --strict-exit --input -`。
   - **禁手写临时 HTTP 脚本**：HTTP 接口验收严禁手写 `http_verify.py`/`urllib`/`fetch` 等客户端脚本塞入 `verify_cmd` 替代 `cases` 或 `http_suite`（`verify_cmd` 仅用于非 HTTP 工具或 DB 辅助回查）。
-- **核心字段**：`http_suite` 传 `task_id`、`requirement_revision`、`base_url`、`config_source`（支持 `appsettings*.json`/`application*.yml`等常见配置）、`report`、`cases`、`redact`。单用例必填 `id`、`acceptance_id`、`name`、`mode`（`read_only`/`write_isolated`/`shared_fixture`/`dependent`）、`method`、`path`、`expected`；有依赖填 `depends_on`。回环默认 `--noproxy *`（`noproxy: false` 可关）。
+- **核心字段**：`http_suite` 传 `task_id`、`requirement_revision`、`base_url`、`config_source`（支持 `appsettings*.json`/`application*.yml`等常见配置）、`report`、`cases`、`redact`。跨服务鉴权可配顶层 `auth`（`url`/`method`/`headers`/`body`/`extract`，支持 `${ENV:VAR}` 内存读取环境变量不落盘、自动脱敏），任意用例和清理可直接引用 `{{auth.<var>}}` 无需写入 `depends_on`。单用例必填 `id`、`acceptance_id`、`name`、`mode`（`read_only`/`write_isolated`/`shared_fixture`/`dependent`）、`method`、`path`、`expected`；有依赖填 `depends_on`。回环默认 `--noproxy *`（`noproxy: false` 可关）。
 - **用例规模与预检**：默认上限 30（超限需 `--base-suite` 或 `allow_large_suite: true`）。批跑前预检代表性请求；只读预检回看响应配顶层 `cases` 的 `"include_body": true`，勿用正式 `task_id` 走 `http_suite` 探测；JSON `body` 须显式 `Content-Type`。独立套件配置排查可选 `python scripts/http_suite.py --root <项目> --input <配置> --validate-only`，复用只读预检，不请求、不落盘，返回 `validated` 不代表验收通过；正常 run 已预检，无需多跑一次。
 - **预算与嵌套规则**：`suite.batch_timeout_seconds` 默认 300s，嵌套 `http_suite.timeout` 至少 `batch_timeout_seconds + min(30, batch_timeout_seconds) + 15`。只读并发、写入/依赖串行，连续 3 次 curl 6/7 停发。嵌套报告外层清理后单向渲染；服务内置查询 POST 标 `mode=read_only`，用 `setup_cmd`/`verify_cmd` 声明 `data_writes`，有写必配 `cleanup_cmd`（末行输出 `{"remaining":0}`；退出码仅以残留归零判定，严禁混入业务断言失败导致 `pending` 连锁阻塞）。
 
@@ -37,7 +37,7 @@ skipped: <数量>
 - **项目必验项**：逐项完成 `state.project_requirements`，证据随 `finish.project_checks` 提交，格式见[检查点协议](templates.md)。Swagger、LSP 等指定方法缺失时标未验证并报告阻塞；只构建成功不能替代。
 
 - **统一 `expected` 契约**：`expected.status` 必填（100～599 整数或非空列表）；除 `{"status":204,"empty_body":true}` 外，须至少一项非空业务断言。`text_contains`、`text_not_contains`、`not_null` 均须为数组且元素是非空字符串，如 `{"status":200,"text_contains":["订单号"],"text_not_contains":["失败"],"not_null":["data.id"]}`，禁止传单个字符串。`json_equals`、`lists`、`lengths` 为字段路径映射对象；`lists` 如 `{"data.items":{"count":2,"all":{"status":"approved"},"unique":"id"}}`，空列表写 `count:0`；另支持 `order`。
-- **增量与跨版本重验**：增量重验设 `suite.incremental=true` 与上轮 `suite.report_sha256`，提交受影响用例及 `depends_on` 上下游，合并已有清理与不可删除残留记录；默认仅列失败/跳过项，`--details` 列全量摘要。变更标准或新需求版本须用新版本号 + 上轮摘要全量重验（保留 `<taskId>.r<旧版本>.md`），不可复用旧版通过结论。
+- **增量与跨版本重验**：增量重验设 `suite.incremental=true` 与上轮 `suite.report_sha256`，提交受影响用例及 `depends_on` 上下游，合并已有清理与不可删除残留记录；默认仅列失败/跳过项，`--details` 列全量摘要。若仅修正上轮 `failed` 用例的测试请求输入且未改动 `expected` 断言，可为该用例提供 `fixture_fix_reason` 在同版本全量重跑（报告自动记录修正留痕）；改动断言或已通过用例仍触发 `PLAN_CHANGED`。变更标准或新需求版本须用新版本号 + 上轮摘要全量重验（保留 `<taskId>.r<旧版本>.md`），不可复用旧版通过结论。
 - **套件沉淀**：`--export-suite .lxl-skills/suites/<模块>.json` 在全量通过后原子导出脱敏用例；`--base-suite` 合并历史回归套件。
 
 ## 清理记录

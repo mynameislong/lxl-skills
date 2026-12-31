@@ -30,6 +30,7 @@ else:
 MODES = {"read_only", "write_isolated", "shared_fixture", "dependent"}
 ID = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 TEMPLATE = re.compile(r"\{\{([A-Za-z0-9_-]{1,80})\.([A-Za-z0-9_-]{1,80})\}\}")
+ENV_TEMPLATE = re.compile(r"\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}")
 SECRET_HEADERS = common.SECRET_HEADERS
 SECRET_VAR_HINTS = ("token", "secret", "password", "passwd", "cookie", "apikey", "api_key", "authorization")
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -118,6 +119,73 @@ def project_path(root, value, field, allow_missing=False):
 
 def redact(text, secrets):
     return common.redact_text(common.redact_secrets(text, secrets))
+
+
+def _validate_http_url(url, code, message):
+    if not isinstance(url, str) or not url.strip() or "\r" in url or "\n" in url:
+        bad(code, message)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        bad(code, message)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        bad(code, message)
+
+
+def _collect_header_secrets(headers):
+    found = []
+    for name, value in headers:
+        if name.lower() in SECRET_HEADERS and value.strip():
+            found.append(value)
+            if match := common.AUTH_SCHEME_RE.search(value):
+                found.append(match[2])
+    return found
+
+
+def render_env_value(value, collected_secrets):
+    """在内存中解析 ${ENV:VAR} 占位符；所有解析值立即记入敏感集合，禁止落盘或回显。"""
+    if isinstance(value, str):
+        missing = []
+
+        def replace(match):
+            name = match.group(1)
+            val = os.environ.get(name)
+            if not val:
+                missing.append(name)
+                return match.group(0)
+            collected_secrets.append(val)
+            return val
+
+        rendered = ENV_TEMPLATE.sub(replace, value)
+        if missing:
+            bad("AUTH_ENV_MISSING", f"认证配置引用的环境变量缺失或为空：{missing[0]}")
+        return rendered
+    if isinstance(value, dict):
+        return {k: render_env_value(v, collected_secrets) for k, v in value.items()}
+    if isinstance(value, list):
+        return [render_env_value(item, collected_secrets) for item in value]
+    return value
+
+
+def validate_auth_config(auth, default_timeout=15):
+    if not isinstance(auth, dict):
+        bad("INVALID_SUITE", "suite.auth 必须是对象")
+    _validate_http_url(auth.get("url"), "INVALID_SUITE", "suite.auth.url 必须是有效的 HTTP(S) 地址")
+    if str(auth.get("method", "POST")).upper() not in ("GET", "POST"):
+        bad("INVALID_SUITE", "suite.auth.method 仅支持 GET 或 POST")
+    header_rows(auth.get("headers"))
+    request_body({"id": "auth", "headers": auth.get("headers"), "body": auth.get("body")})
+    extract = auth.get("extract")
+    if not isinstance(extract, dict) or not extract or any(
+            not isinstance(k, str) or not ID.fullmatch(k) or not isinstance(v, str) or not v.strip()
+            for k, v in extract.items()):
+        bad("INVALID_SUITE", "suite.auth.extract 须为非空的变量名到 JSON 路径映射")
+    timeout = auth.get("timeout_seconds", default_timeout)
+    if type(timeout) is not int or not 1 <= timeout <= 300:
+        bad("INVALID_SUITE", "suite.auth.timeout_seconds 须为 1 到 300 的整数")
+    if "noproxy" in auth and not isinstance(auth["noproxy"], bool):
+        bad("INVALID_SUITE", "suite.auth.noproxy 必须为布尔值")
+    return set(extract.keys())
 
 
 def template_refs(value):
@@ -264,6 +332,10 @@ def validate_case(case, known_ids, *, is_cleanup=False, business_ids=None):
     legacy = sorted(key for key in case if key == "expect_status" or key.startswith("assert_"))
     if legacy:
         bad("INVALID_CASE", f"3.0.0 已统一使用 expected.* 断言，请移除旧字段 {legacy}")
+    if "fixture_fix_reason" in case:
+        reason = case["fixture_fix_reason"]
+        if not isinstance(reason, str) or not reason.strip():
+            bad("INVALID_CASE", f"Case {case['id']} 的 fixture_fix_reason 必须是非空字符串")
     expected = case["expected"]
     validate_expected(expected, case_id=case["id"], allow_exit_code=True, on_error=lambda msg: bad("INVALID_CASE", msg))
     return case
@@ -355,6 +427,15 @@ def validate_plan(suite, *, allow_large=False):
         ids.append(case["id"])
     if len(ids) != len(set(ids)):
         bad("INVALID_SUITE", "case ids must be unique")
+    auth_vars = set()
+    if suite.get("auth") is not None:
+        auth_vars = validate_auth_config(suite["auth"], suite.get("timeout_seconds", 15))
+        if "auth" in ids:
+            bad("INVALID_SUITE", "配置 suite.auth 时业务用例 id 不能命名为 auth")
+    if "fixture_fix_reason" in suite:
+        reason = suite["fixture_fix_reason"]
+        if not isinstance(reason, str) or not reason.strip():
+            bad("INVALID_SUITE", "suite.fixture_fix_reason 必须是非空字符串")
     known = set(ids)
     writes = set()
     extract_map, dep_map = {}, {}
@@ -379,6 +460,12 @@ def validate_plan(suite, *, allow_large=False):
                 stack.extend(dep_map.get(item, ()))
         return seen
 
+    def _check_auth_ref(label, ref_var):
+        if not auth_vars:
+            bad("INVALID_CASE", f"{label} 引用了 {{{{auth.{ref_var}}}}}，但未配置 suite.auth")
+        if ref_var not in auth_vars:
+            bad("INVALID_CASE", f"{label} 引用了 suite.auth.extract 中未声明的变量 {{{{auth.{ref_var}}}}}")
+
     for case in cases:
         refs = TEMPLATE.findall(case["path"])
         if "headers" in case:
@@ -392,6 +479,9 @@ def validate_plan(suite, *, allow_large=False):
         allowed_sources = set(direct) if len(direct) > 8 else direct
         indirect = False
         for ref_id, ref_var in refs:
+            if ref_id == "auth":
+                _check_auth_ref(f"Case {case['id']}", ref_var)
+                continue
             if not indirect and ref_id not in allowed_sources:
                 allowed_sources = ancestors(case["id"])
                 indirect = True
@@ -467,6 +557,9 @@ def validate_plan(suite, *, allow_large=False):
                 ext_trigger_refs.append(ref_id)
             allowed_refs = triggers | seen_cleanup | set(ext_trigger_refs)
             for ref_id, ref_var in template_refs([item["path"], item.get("headers"), item.get("body")]):
+                if ref_id == "auth":
+                    _check_auth_ref(f"Cleanup {item['id']}", ref_var)
+                    continue
                 if ref_id not in allowed_refs:
                     bad("INVALID_CASE", f"Cleanup {item['id']} 引用了未声明归属前置的变量 {{{{{ref_id}.{ref_var}}}}}")
                 if ref_var not in extract_map.get(ref_id, ()):
@@ -566,8 +659,8 @@ def curl_executable():
     bad("CURL_NOT_FOUND", "curl is not available")
 
 
-def curl_command(executable, suite, case, body_text):
-    url = suite["base_url"].rstrip("/") + case["path"]
+def curl_command(executable, suite, case, body_text, *, override_url=None, override_noproxy=None):
+    url = override_url if override_url is not None else (suite["base_url"].rstrip("/") + case["path"])
     timeout = case.get("timeout_seconds", suite.get("timeout_seconds", 15))
     if type(timeout) is not int or not 1 <= timeout <= 300:
         bad("INVALID_CASE", f"Case {case['id']} has invalid timeout")
@@ -575,11 +668,11 @@ def curl_command(executable, suite, case, body_text):
     command = [executable, "--globoff", "--silent", "--show-error", "--max-time", str(timeout),
                "--request", method, "--url", url,
                "--write-out", "\n%{http_code}"]
-    noproxy_opt = suite.get("noproxy")
+    noproxy_opt = override_noproxy if override_noproxy is not None else suite.get("noproxy")
     if noproxy_opt is True:
         command.extend(["--noproxy", "*"])
     elif noproxy_opt is None:
-        host = (urlsplit(suite["base_url"]).hostname or "").lower()
+        host = (urlsplit(url).hostname or "").lower()
         if host in LOOPBACK_HOSTS:
             command.extend(["--noproxy", "*"])
     for name, value in header_rows(case.get("headers")):
@@ -690,11 +783,7 @@ def _execute_case(executable, suite, case, deadline, extra_secrets=None):
     elapsed = round((time.perf_counter() - started) * 1000)
     # 先合并全局、套件和本次请求的凭据，避免短值先替换后泄露长值尾部。
     secrets = common.RUNTIME_SECRETS.union(suite.get("redact", []), extra_secrets or ())
-    for name, value in headers:
-        if name.lower() in SECRET_HEADERS and value.strip():
-            secrets.add(value)
-            if match := common.AUTH_SCHEME_RE.search(value):
-                secrets.add(match[2])
+    secrets.update(_collect_header_secrets(headers))
     # 先识别需要按字段脱敏的 JSON，和断言、提取共用解析结果。
     lower = raw_body[:8193].lower()
     mask_body = bool(secrets) or "\\" in lower or any(hint in lower for hint in common.SENSITIVE_KEY_HINTS)
@@ -855,7 +944,60 @@ def verify_removal(executable, suite, item, row, owner, deadline, secrets):
         row["result"] = "failed"
 
 
-def run_suite(executable, suite):
+def run_auth(executable, suite, deadline):
+    """在执行业务用例前按 suite.auth 向独立认证端点获取令牌；所有凭据与提取值仅驻留内存并强制脱敏。"""
+    auth = suite["auth"]
+    auth_secrets = []
+    url = render_env_value(auth["url"], auth_secrets)
+    _validate_http_url(url, "AUTH_FAILED", "解析环境变量后的认证地址必须是合法 HTTP(S) URL")
+    headers = render_env_value(auth.get("headers"), auth_secrets) if auth.get("headers") is not None else None
+    auth_secrets.extend(_collect_header_secrets(header_rows(headers)))
+    body = render_env_value(auth.get("body"), auth_secrets) if "body" in auth else None
+    method = str(auth.get("method", "POST")).upper()
+    timeout = auth.get("timeout_seconds", suite.get("timeout_seconds", 15))
+    synthetic = {"id": "auth", "method": method, "headers": headers, "timeout_seconds": timeout}
+    if body is not None:
+        synthetic["body"] = body
+    body_text = request_body(synthetic)
+    command = curl_command(
+        executable, suite, synthetic, body_text,
+        override_url=url, override_noproxy=auth.get("noproxy"),
+    )
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        bad("AUTH_FAILED", "认证请求前已超出整批超时预算")
+    try:
+        result = subprocess.run(
+            command, capture_output=True, check=False,
+            input=body_text.encode("utf-8") if body_text is not None else None,
+            timeout=min(timeout + 5, remaining),
+        )
+    except subprocess.TimeoutExpired:
+        bad("AUTH_FAILED", "认证请求超时")
+    except OSError as exc:
+        bad("AUTH_FAILED", f"认证请求执行失败：{type(exc).__name__}")
+    raw, separator, code = result.stdout.rpartition(b"\n")
+    status = int(code) if separator and code.isdigit() else None
+    raw_body = (raw if separator else result.stdout).decode("utf-8", errors="replace")
+    stderr = common.decode_output_bytes(result.stderr).strip()
+    if result.returncode != 0 or status is None or not 200 <= status < 300:
+        detail = redact(stderr or raw_body[:200], auth_secrets)
+        bad("AUTH_FAILED", f"认证端点返回异常（HTTP {status}，curl={result.returncode}）：{detail}")
+    ok_json, parsed = parse_response(raw_body)
+    if not ok_json or parsed is None:
+        bad("AUTH_FAILED", "认证端点响应不是有效 JSON，无法提取令牌")
+    extracted = {}
+    for var_name, expr in auth["extract"].items():
+        found, val = json_path(parsed, expr)
+        if not found or isinstance(val, bool) or not isinstance(val, (str, int, float)) or not str(val):
+            bad("AUTH_FAILED", f"认证响应缺少提取字段 {var_name} ({expr})")
+        text_val = str(val)
+        extracted[var_name] = text_val
+        auth_secrets.append(text_val)
+    return extracted, auth_secrets
+
+
+def run_suite(executable, suite, *, prefetched_auth=None):
     cases = suite["cases"]
     pending = {case["id"]: case for case in cases}
     results = {}
@@ -865,6 +1007,10 @@ def run_suite(executable, suite):
     if type(budget) is not int or budget <= 0:
         bad("INVALID_SUITE", "整批超时秒数须为正整数")
     deadline = time.monotonic() + budget
+    if suite.get("auth") is not None:
+        auth_extracted, auth_secrets = prefetched_auth if prefetched_auth is not None else run_auth(executable, suite, deadline)
+        extracted_store["auth"] = auth_extracted
+        runtime_secrets.extend(auth_secrets)
     connection_errors = 0
     parallel = suite.get("max_parallel", 4)
     # 独立只读请求按完成进度补位，写入和依赖用例等在途请求结束后串行跑。
@@ -895,10 +1041,14 @@ def run_suite(executable, suite):
                     case = next(reads, None)
                     if case is None:
                         break
-                    future = pool.submit(run_case, executable, suite, case, deadline, list(runtime_secrets))
+                    resolved_case, secret_vals = resolve_case_templates(case, extracted_store)
+                    del pending[case["id"]]
+                    if resolved_case is None:
+                        results[case["id"]] = skipped_case(case, secret_vals)
+                        continue
+                    future = pool.submit(run_case, executable, suite, resolved_case, deadline, list(runtime_secrets) + secret_vals)
                     running[future] = case["id"]
                     future.add_done_callback(completed.put)
-                    del pending[case["id"]]
                 if running:
                     while running:
                         future = completed.get()
@@ -1160,6 +1310,12 @@ def markdown_report(suite, results, cleanup_results=None):
         f"- 通过：{passed}，失败：{failed}，未执行：{skipped}",
         "",
     ]
+    fixture_fixes = suite.get("_fixture_fixes") or {}
+    if fixture_fixes:
+        lines.append("- 上轮失败用例输入修正留痕（仅修正测试请求输入，断言未变更）：")
+        for cid, reason in sorted(fixture_fixes.items()):
+            lines.append(f"  - `{cid}`：{redact(reason, all_secrets)}")
+        lines.append("")
     # 历史业务和清理明细只保存了文本。只保留工具生成的标题前缀和协议行，
     # 用例名、请求、响应及断言按本轮新增的凭据重新脱敏。
     history = {item["case_id"]: item["saved"] for item in results if "saved" in item}
@@ -1286,7 +1442,7 @@ def sanitize_case_for_export(case, secrets):
     cleaned = {}
     for key, val in case.items():
         # 核销编号只属于原任务；通用回归可保留只读断言，但不能跨任务销账。
-        if key in ("resolves_cleanup", "residual_check"):
+        if key in ("resolves_cleanup", "residual_check", "fixture_fix_reason"):
             continue
         if key == "headers" and isinstance(val, dict):
             safe_headers = {}
@@ -1426,7 +1582,16 @@ def prepare_run(root, suite, path, *, dry_run=False):
             fields.extend([x["mode"], x.get("headers"), x.get("body"), "body" in x])
         return evidence.digest(fields)
 
+    def assertion_hash(x):
+        return evidence.digest([
+            x["acceptance_id"], x["method"], urlsplit(x["path"]).path, x["mode"], x["expected"],
+            x.get("depends_on", []), x.get("extract", {}),
+        ])
+
     plan = {x["id"]: case_hash(x) for x in suite["cases"]}
+    assertion_plan = {x["id"]: assertion_hash(x) for x in suite["cases"]}
+    case_by_id = {x["id"]: x for x in suite["cases"]}
+    fixture_fixes = {}
     prior_rows = []
     if suite.get("incremental") and (not suite.get("task_id") or not revision):
         bad("INVALID_REPORT", "增量重验须指定任务和需求版本")
@@ -1475,8 +1640,28 @@ def prepare_run(root, suite, path, *, dry_run=False):
             changed = sorted(x for x in original.keys() & plan.keys()
                              if original[x] is not None and original[x] != compare[x])
             if changed:
-                bad("PLAN_CHANGED", f"用例 {changed} 的依赖、请求或断言变化，恢复原计划或重新确认后升版全量重验")
+                prior_status = {r.get("case_id"): r.get("result") for r in prior.get("rows", []) if isinstance(r, dict)}
+                prior_assertions = prior.get("assertion_plan") or {}
+                suite_fix_reason = suite.get("fixture_fix_reason")
+                disallowed = []
+                for cid in changed:
+                    reason = case_by_id[cid].get("fixture_fix_reason") or suite_fix_reason
+                    can_fix = (
+                        not suite.get("incremental")
+                        and prior_status.get(cid) == "failed"
+                        and cid in prior_assertions
+                        and prior_assertions[cid] == assertion_plan[cid]
+                        and isinstance(reason, str) and reason.strip()
+                    )
+                    if can_fix:
+                        fixture_fixes[cid] = reason.strip()
+                    else:
+                        disallowed.append(cid)
+                if disallowed:
+                    bad("PLAN_CHANGED", f"用例 {disallowed} 的依赖、请求或断言变化，恢复原计划或重新确认后升版全量重验")
             plan = {**original, **plan}
+            assertion_plan = {**(prior.get("assertion_plan") or {}), **assertion_plan}
+            fixture_fixes = {**(prior.get("fixture_fixes") or {}), **fixture_fixes}
         suite.update(_pending=prior["pending"], _owners=prior["owners"], _prior_sha=digest,
                      _previous_cleanup_raw=prior["history"], _contracts=prior["contracts"])
     else:
@@ -1509,12 +1694,14 @@ def prepare_run(root, suite, path, *, dry_run=False):
             frozen[key] = evidence.digest(contract)
         elif key in frozen and any(item.get(x) for x in ("run_if_passed", "run_if_extracted")):
             bad("PLAN_CHANGED", "创建关联的清理不能移除原回查契约")
+    suite["_fixture_fixes"] = fixture_fixes
     suite["_run"] = dict(schema=1, task=task, revision=revision, run=uuid.uuid4().hex,
                          config_source=suite["config_source"], config_sha256=config_sha, environment=environment,
                          cleanup_plan=frozen, service_required=suite.get("_nested_service") is True,
                          has_writes=has_writes or bool(suite.get("incremental") and prior and prior.get("has_writes")),
                          parent=prior["run"] if prior else None, target=target, binding=binding,
-                         report=suite["report"], plan=plan)
+                         report=suite["report"], plan=plan, assertion_plan=assertion_plan,
+                         fixture_fixes=fixture_fixes)
     return prior_rows
 
 
@@ -1524,6 +1711,7 @@ def check_run(root, suite, report_path, *, dry_run=False):
     suite.pop("_previous_dependencies", None)
     suite.pop("_previous_cleanup_raw", None)
     suite.pop("_runtime_secrets", None)
+    suite.pop("_fixture_fixes", None)
     suite["_contracts"] = {}
     suite.pop("_verified_prior", None)
     try:
@@ -1540,12 +1728,16 @@ def _execute_locked(root, suite, report_path, marker, details, export_suite, dia
     previous = check_run(root, suite, report_path)
     validated = time.perf_counter() if diagnostics else None
     executable = curl_executable()
+    prefetched_auth = None
+    if suite.get("auth") is not None:
+        auth_budget = suite.get("batch_timeout_seconds", 300)
+        prefetched_auth = run_auth(executable, suite, time.monotonic() + auth_budget)
     # 标记不包含请求内容；成功写入新结论后才清除，强杀或磁盘故障时拒绝沿用旧通过证据。
     with marker.open("x", encoding="utf8") as stream:
         json.dump(dict(pid=os.getpid(), task=suite["_run"]["task"], report=suite["report"],
                        run=suite["_run"]["run"], phase="executing", cleanup=[x["id"] for x in suite.get("cleanup", [])],
                        cases=[case["id"] for case in suite["cases"]]), stream)
-    results, cleanup_results = run_suite(executable, suite)
+    results, cleanup_results = run_suite(executable, suite, prefetched_auth=prefetched_auth)
     # 只记录编号和结论，崩溃恢复不依赖旧成功报告，也不落盘原始请求。
     with marker.open("a", encoding="utf8") as stream:
         stream.write(chr(10) + json.dumps(dict(phase="reporting", results={row["case_id"]: row["result"]

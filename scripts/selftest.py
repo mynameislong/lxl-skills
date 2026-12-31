@@ -4761,6 +4761,222 @@ def test_validate_only_has_no_side_effects():
         assert not thread.is_alive()
 
 
+def test_http_suite_cross_origin_auth_and_env_redaction():
+    """suite.auth 支持跨端口独立认证端点与 ${ENV:VAR} 内存凭据，自动脱敏且无需 depends_on。"""
+    import http_suite
+    auth_secret_pwd = "MySuperSecretPwd_2026!"
+    issued_token = "cross_origin_jwt_token_998877"
+
+    class AuthHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length).decode("utf-8") if length else ""
+            if self.path == "/connect/token" and f"password={auth_secret_pwd}" in raw and "username=tester" in raw:
+                body = json.dumps({"access_token": issued_token, "token_type": "Bearer"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                body = b'{"error":"invalid_grant"}'
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+    class ApiHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/api/me" and self.headers.get("Authorization") == f"Bearer {issued_token}":
+                body = json.dumps({"ok": True, "user": "tester"}).encode("utf-8")
+                self.send_response(200)
+            else:
+                body = b'{"ok":false}'
+                self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    auth_server = ThreadingHTTPServer(("127.0.0.1", 0), AuthHandler)
+    api_server = ThreadingHTTPServer(("127.0.0.1", 0), ApiHandler)
+    threading.Thread(target=auth_server.serve_forever, daemon=True).start()
+    threading.Thread(target=api_server.serve_forever, daemon=True).start()
+    try:
+        auth_url = f"http://127.0.0.1:{auth_server.server_port}/connect/token"
+        api_url = f"http://127.0.0.1:{api_server.server_port}"
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp).resolve()
+            write(project / "appsettings.json", "{}")
+            payload = {
+                "suite": {
+                    "base_url": api_url,
+                    "config_source": "appsettings.json",
+                    "report": ".lxl-skills/deliveries/cross-auth.md",
+                    "noproxy": True,
+                    "auth": {
+                        "url": auth_url,
+                        "method": "POST",
+                        "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+                        "body": "grant_type=password&username=${ENV:LXL_TEST_AUTH_USER}&password=${ENV:LXL_TEST_AUTH_PWD}",
+                        "extract": {"access_token": "access_token"},
+                        "noproxy": True,
+                    },
+                    "cases": [
+                        {
+                            "id": "me", "acceptance_id": "AC-1", "name": "并发只读携带跨端点令牌",
+                            "method": "GET", "path": "/api/me", "mode": "read_only",
+                            "headers": {"Authorization": "Bearer {{auth.access_token}}"},
+                            "expected": {"status": 200, "json_equals": {"ok": True, "user": "tester"}},
+                        }
+                    ],
+                }
+            }
+            os.environ["LXL_TEST_AUTH_USER"] = "tester"
+            os.environ["LXL_TEST_AUTH_PWD"] = auth_secret_pwd
+            try:
+                res = http_suite.execute(project, payload)
+                assert res["result"] == "passed" and res["passed"] == 1, res
+                report_text = (project / ".lxl-skills/deliveries/cross-auth.md").read_text(encoding="utf-8")
+                assert auth_secret_pwd not in report_text, "password leaked to report"
+                assert issued_token not in report_text, "token leaked to report"
+                # 缺失环境变量时报错 AUTH_ENV_MISSING 且不留 .running 标记
+                os.environ.pop("LXL_TEST_AUTH_PWD", None)
+                payload["suite"]["report"] = ".lxl-skills/deliveries/cross-auth-missing.md"
+                try:
+                    http_suite.execute(project, payload)
+                    raise AssertionError("expected AUTH_ENV_MISSING")
+                except http_suite.SuiteError as exc:
+                    assert exc.code == "AUTH_ENV_MISSING", exc.code
+                markers = list((project / ".lxl-skills/deliveries").glob(".suite-*.running"))
+                assert not markers, f"unexpected leftover marker: {markers}"
+            finally:
+                os.environ.pop("LXL_TEST_AUTH_USER", None)
+                os.environ.pop("LXL_TEST_AUTH_PWD", None)
+    finally:
+        auth_server.shutdown()
+        auth_server.server_close()
+        api_server.shutdown()
+        api_server.server_close()
+
+
+def test_http_suite_fixture_fix_reason_guards():
+    """仅允许修正上轮 failed 用例的测试请求输入且不改断言；改断言或已通过用例仍触发 PLAN_CHANGED。"""
+    import http_suite
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            data = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            if self.path == "/api/check" and data.get("hasMain") is True:
+                body = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+            else:
+                body = json.dumps({"ok": False, "detail": "missing main"}).encode("utf-8")
+                self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp).resolve()
+            write(project / "appsettings.json", "{}")
+
+            def build_payload(bad_has_main, *, bad_path="/api/check", bad_expect=200, ok_extra=None, fix_reason=None, ok_fix_reason=None):
+                c_ok = {
+                    "id": "c_ok", "acceptance_id": "AC-1", "name": "正常用例",
+                    "method": "POST", "path": "/api/check", "mode": "read_only",
+                    "headers": {"Content-Type": "application/json"},
+                    "body": {"hasMain": True, **({"extra": ok_extra} if ok_extra else {})},
+                    "expected": {"status": 200, "json_equals": {"ok": True}},
+                }
+                if ok_fix_reason:
+                    c_ok["fixture_fix_reason"] = ok_fix_reason
+                c_bad = {
+                    "id": "c_bad", "acceptance_id": "AC-2", "name": "待修正夹具用例",
+                    "method": "POST", "path": bad_path, "mode": "read_only",
+                    "headers": {"Content-Type": "application/json"},
+                    "body": {"hasMain": bad_has_main},
+                    "expected": {"status": bad_expect, "json_equals": {"ok": bad_expect == 200}},
+                }
+                if fix_reason:
+                    c_bad["fixture_fix_reason"] = fix_reason
+                return {
+                    "suite": {
+                        "task_id": "fix-guard-20261231",
+                        "requirement_revision": 1,
+                        "base_url": base_url,
+                        "config_source": "appsettings.json",
+                        "report": ".lxl-skills/deliveries/fix-guard-20261231.md",
+                        "noproxy": True,
+                        "cases": [c_ok, c_bad],
+                    }
+                }
+
+            # 第 1 轮：c_ok 通过，c_bad 因请求体漏主料失败
+            r1 = http_suite.execute(project, build_payload(False))
+            assert r1["result"] == "failed" and r1["passed"] == 1 and r1["failed"] == 1, r1
+
+            # 1) 改 c_bad 请求体但不提供 fixture_fix_reason -> PLAN_CHANGED
+            try:
+                http_suite.execute(project, build_payload(True))
+                raise AssertionError("expected PLAN_CHANGED without fixture_fix_reason")
+            except http_suite.SuiteError as exc:
+                assert exc.code == "PLAN_CHANGED", exc.code
+
+            # 2) 改 c_bad 断言且提供 fixture_fix_reason -> PLAN_CHANGED（防降级断言作弊）
+            try:
+                http_suite.execute(project, build_payload(False, bad_expect=400, fix_reason="试图改断言"))
+                raise AssertionError("expected PLAN_CHANGED on assertion change")
+            except http_suite.SuiteError as exc:
+                assert exc.code == "PLAN_CHANGED", exc.code
+
+            # 3) 改已 passed 的 c_ok 请求体 -> PLAN_CHANGED
+            try:
+                http_suite.execute(project, build_payload(False, ok_extra="v2", ok_fix_reason="试图改已通过用例"))
+                raise AssertionError("expected PLAN_CHANGED on passed case change")
+            except http_suite.SuiteError as exc:
+                assert exc.code == "PLAN_CHANGED", exc.code
+
+            # 3.5) 偷换接口路径（即使带 fixture_fix_reason）-> PLAN_CHANGED
+            try:
+                http_suite.execute(project, build_payload(True, bad_path="/api/other", fix_reason="试图偷换接口路径"))
+                raise AssertionError("expected PLAN_CHANGED on path change")
+            except http_suite.SuiteError as exc:
+                assert exc.code == "PLAN_CHANGED", exc.code
+
+            # 4) 仅修正上轮 failed 的 c_bad 请求体（断言与路径段不变）+ 提供 fixture_fix_reason -> 放行并通过且留痕
+            r2 = http_suite.execute(project, build_payload(True, fix_reason="补齐 c_bad 请求体中的主料字段 hasMain=true"))
+            assert r2["result"] == "passed" and r2["passed"] == 2 and r2["failed"] == 0, r2
+            report_text = (project / ".lxl-skills/deliveries/fix-guard-20261231.md").read_text(encoding="utf-8")
+            assert "上轮失败用例输入修正留痕" in report_text, report_text
+            assert "补齐 c_bad 请求体中的主料字段 hasMain=true" in report_text, report_text
+
+            # 5) 同版本再次重跑（不带 fixture_fix_reason）仍保留历史修正留痕
+            r3 = http_suite.execute(project, build_payload(True))
+            assert r3["result"] == "passed", r3
+            report_text_3 = (project / ".lxl-skills/deliveries/fix-guard-20261231.md").read_text(encoding="utf-8")
+            assert "补齐 c_bad 请求体中的主料字段 hasMain=true" in report_text_3, report_text_3
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def main():
     from consistency_tests import (test_confirmation_contracts, test_independent_execution_receipts,
         test_native_question_card_parity, test_reply_cli_and_real_powershell_utf8, test_shared_http_contract_and_evidence,
@@ -4854,6 +5070,8 @@ def main():
         test_report_version_matches_skill,
         test_auto_transport_and_interrupted_delivery,
         test_curl_suite_and_report,
+        test_http_suite_cross_origin_auth_and_env_redaction,
+        test_http_suite_fixture_fix_reason_guards,
     ]
     failed = 0
     for test in tests:
