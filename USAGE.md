@@ -92,6 +92,8 @@ python <skill>/scripts/http_suite.py --root <项目绝对路径> --strict-exit -
 
 每个用例显式填写 `mode`、`expected.status` 和业务断言；`config_source` 支持常见配置文件（如 `<HostDir>/appsettings*.json`、`application*.yml/yaml/properties`、`config*.json/yaml/toml`、`.env*`、`settings.py`、`pyproject.toml`、`package.json`）。对 `127.0.0.1` / `localhost` / `::1` 默认启用 `--noproxy *`（显式传 `noproxy: false` 可关闭）。支持 `extract` 提取响应变量并在后续用例用 `{{caseId.varName}}` 引用（敏感变量自动脱敏），支持顶层 `cleanup` 阶段按 `run_if_passed` 或 `run_if_extracted` 独立收尾（兼容 URL 路径与 POST JSON Body 删除/回查）；无 HTTP 物理删除接口时，在 `service_verify.py` 外层配置 `cleanup_cmd`（末行输出 `{"remaining":0}`）即可托管嵌套 `http_suite` 写用例清理。可用 `--base-suite .lxl-skills/suites/<模块>.json` 合并历史回归套件，全部通过时可用 `--export-suite` 导出脱敏套件。`--diagnostics` 只读返回准备、校验、用例执行、报告生成、报告写入、响应组装与套件导出的耗时，不改变断言或清理判定；`service_verify.py run --diagnostics` 会同时透传到嵌入的 `http_suite`。完整字段、依赖调度与增量重验（合并保留历次清理记录）见[接口验收](references/test-report.md#http-验收)。
 
+跨服务取 Token 时，在套件顶层配置 `auth`（`url`/`method`/`headers`/`body`/`extract`），凭据用 `${ENV:VAR}` 占位符从环境变量内存读取、不落盘并自动脱敏，用例与清理以 `{{auth.<var>}}` 引用，无需写入 `depends_on`。认证地址默认只允许回环（`127.0.0.1` / `localhost` / `::1`）或与 `base_url` 同源；非回环且非同源的主机须在环境变量 `LXL_AUTH_ALLOWED_HOSTS` 中精确放行（逗号分隔的 `host` 或 `host:port`），未放行时套件在发请求前即被拦截。上轮失败用例仅因请求输入笔误、且不改 `expected` 断言时，可为该用例加 `fixture_fix_reason` 同版本全量重跑，报告自动留痕；改动断言或已通过用例仍触发 `PLAN_CHANGED`。
+
 ## 安装和查版本
 
 只读诊断检查点：`python scripts/checkpoint.py check --root <项目绝对路径> --task-id <任务> --diagnostics`。额外展示未覆盖文件、清理能力边界和分阶段耗时，不写状态、不改变通过条件。计时字段有包含关系：`read_and_scan` 包含 `input/state_read/manifest_refresh`，`verification` 包含 `setup/cases/http_suite/verify_command`；这些汇总项和子项不能重复相加。其他检查点命令可追加 `--diagnostics` 查看总耗时。文件没有基线时只表示覆盖缺口，不能当作已确认的新增、修改或删除。`service_verify.py run --diagnostics` 与 `http_suite.py --diagnostics` 同样只增加耗时字段，不改变普通输出、业务断言或清理结果。

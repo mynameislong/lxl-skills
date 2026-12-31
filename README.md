@@ -28,7 +28,8 @@
 - **显式触发，零误打扰**：仅在输入 `$lxl-skills`（Codex）或 `/lxl-skills`（Claude Code）时启用。
 - **按风险分级路由**：低风险小改走 **L1**（会话内快速闭环）；常规跨模块任务走 **L2-normal** 自检和自动验收，资金、权限等高风险任务走 **L2-high** 独立审查与验收。
 - **真接口验收与自动清理**：内置 `service_verify.py` / `http_suite.py`，一键启服探活、批量 curl 断言、前置拦截缺 `Content-Type` 与用例膨胀，结束后自动物理清理数据并核验端口释放。
-- **严格安全边界**：默认仅按 `appsettings.json` 本地验证（除非指定 `appsettings.Development.json`）；DDL、改删业务数据、改生产配置、新增依赖、Git 提交/推送均需单独授权。
+- **严格安全边界**：默认按 `appsettings.json` 验证（除非指定 `appsettings.Development.json`），请确保其中连接串指向本地/测试环境；DDL、改删业务数据、改生产配置、新增依赖、Git 提交/推送均需单独授权。
+- **跨服务鉴权**：验收需先去另一服务取 Token 时，在 `http_suite` 的 `suite.auth` 配置独立认证端点，凭据经 `${ENV:VAR}` 内存读取不落盘、自动脱敏；非回环且非同源的认证主机须经环境变量 `LXL_AUTH_ALLOWED_HOSTS` 精确放行，杜绝凭据外发。
 - **断点续办与质量内建**：L2 任务自动留痕，支持 `status` / `resume` / `cancel`；内建反过度设计审查与数据库/PostgreSQL 规范。
 
 ## 快速开始
@@ -84,9 +85,25 @@ $lxl-skills dev 给订单列表增加按供应商编码筛选
 
 ## 授权边界与交付物
 
-- **确认方案后默认授权**：仅限按 `appsettings.json`（除非指定 `appsettings.Development.json`）本地构建、本任务服务启停、写入带唯一前缀的测试数据并物理清理（残留 = 0）；只需静态检查请注明“只读验证”。
+- **确认方案后默认授权**：仅限按 `appsettings.json`（除非指定 `appsettings.Development.json`，连接串须指向本地/测试环境）构建、本任务服务启停、写入带唯一前缀的测试数据并物理清理（残留 = 0）；只需静态检查请注明“只读验证”。
 - **必须单独明确授权**：执行 DDL（默认仅交付 SQL）、改删已有业务数据、改生产配置、扩大文件范围、新增依赖、部署发布及 Git 提交/推送/合并。详见 [核心执行边界](SKILL.md#核心执行边界)、[建表与改表规则](references/database-schema.md)、[PostgreSQL 规范](references/database-postgresql.md)。
 - **产物位置**：L1 直接在会话交付；L2 在业务项目目录生成检查点 `.lxl-skills/state/<taskId>.md` 与交付报告 `.lxl-skills/deliveries/<taskId>.md`。成功后保留全部报告、画像、经验和套件，只清理本任务状态、临时证据和空目录。
+
+## 目录结构
+
+```text
+SKILL.md          技能入口：触发条件、风险分级与核心执行边界
+USAGE.md          使用手册
+workflows/        L1 / L2 任务流程
+agents/           独立 Reviewer / Verifier 子代理规范
+references/       数据库、验收、平台适配等专项规范
+examples/         示例走查
+scripts/          零依赖工具层（Python 标准库）
+  checkpoint.py     任务状态机与断点续办
+  service_verify.py 一键启服、探活与验收
+  http_suite.py     批量接口验收与跨服务鉴权
+  tests/            自测（87 项，Windows / Ubuntu CI）
+```
 
 ## 更新
 
