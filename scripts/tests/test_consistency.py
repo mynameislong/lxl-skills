@@ -11,7 +11,10 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 CP = ROOT / "scripts/checkpoint.py"
 
 
@@ -772,3 +775,15 @@ def test_installer_single_codex_entry():
         install("-DevLink", "-ClaudeDir", str(root / "claude/skills"), "-CodexDir", str(dev))
         assert (dev / "lxl-skills").resolve() == source
         install("-Doctor", "-DevLink", "-ClaudeDir", str(root / "claude/skills"), "-CodexDir", str(dev))
+
+
+TESTS = [
+    test_confirmation_contracts,
+    test_independent_execution_receipts,
+    test_native_question_card_parity,
+    test_reply_cli_and_real_powershell_utf8,
+    test_shared_http_contract_and_evidence,
+    test_explicit_dotnet_runtime_contract,
+    test_release_record_gate,
+    test_installer_single_codex_entry,
+]

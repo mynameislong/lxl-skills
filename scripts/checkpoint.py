@@ -13,9 +13,9 @@ import uuid
 from pathlib import Path
 
 if __package__:
-    from .lxl_checkpoint import common, delivery, evolve, flow, interaction, manifest, profile, verification, evidence as audit
+    from .lxl_checkpoint import common, delivery, evolve, flow, interaction, manifest, profile, schemas, verification, evidence as audit
 else:
-    from lxl_checkpoint import common, delivery, evolve, flow, interaction, manifest, profile, verification, evidence as audit
+    from lxl_checkpoint import common, delivery, evolve, flow, interaction, manifest, profile, schemas, verification, evidence as audit
 
 # 保留宿主与自测使用的公共入口。
 StateError = common.StateError
@@ -58,7 +58,7 @@ def validate_baseline_acknowledgements(value):
         common.time_ok(row["confirmed_at"], "baseline_acknowledgements.confirmed_at")
 
 
-def validate(data, project, verify_sidecars=True):
+def validate(data: schemas.StateDict, project: str | Path, verify_sidecars: bool = True) -> None:
     if not isinstance(data, dict) or REQ - data.keys():
         bad("INVALID_STATE", "Required state fields are missing")
     common.controls(data)
@@ -291,7 +291,7 @@ def input_json(empty=False):
     return value
 
 
-def op_status(args):
+def op_status(args: argparse.Namespace) -> dict:
     project = common.root(args.root)
     folder = common.directory(project)
     runs = audit.incomplete_runs(project, args.task_id)
@@ -392,7 +392,7 @@ def op_profile(args):
     return profile.read_profile(project)
 
 
-def op_init(args):
+def op_init(args: argparse.Namespace) -> dict:
     project = common.root(args.root)
     request = input_json()
     data = request.get("state")
@@ -629,7 +629,7 @@ def settle_cancel(project, data, request):
                               "ports": request["ports"], "resolutions": resolutions}
 
 
-def op_transition(args):
+def op_transition(args: argparse.Namespace) -> dict:
     project = common.root(args.root)
     request = input_json()
     folder = common.directory(project)

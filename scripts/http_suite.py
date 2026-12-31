@@ -21,10 +21,10 @@ from pathlib import Path
 from urllib.parse import urlsplit, parse_qsl, unquote
 
 if __package__:
-    from .lxl_checkpoint import common, configuration, evidence
+    from .lxl_checkpoint import common, configuration, evidence, schemas
     from .lxl_checkpoint.verification import evaluate_expected, json_equal, json_path, pending_cleanup, render_case_details, validate_expected
 else:
-    from lxl_checkpoint import common, configuration, evidence
+    from lxl_checkpoint import common, configuration, evidence, schemas
     from lxl_checkpoint.verification import evaluate_expected, json_equal, json_path, pending_cleanup, render_case_details, validate_expected
 
 MODES = {"read_only", "write_isolated", "shared_fixture", "dependent"}
@@ -34,6 +34,7 @@ ENV_TEMPLATE = re.compile(r"\$\{ENV:([A-Za-z_][A-Za-z0-9_]*)\}")
 SECRET_HEADERS = common.SECRET_HEADERS
 SECRET_VAR_HINTS = ("token", "secret", "password", "passwd", "cookie", "apikey", "api_key", "authorization")
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+AUTH_ALLOWED_HOSTS_ENV = "LXL_AUTH_ALLOWED_HOSTS"
 CONFIG_NAME_RE = re.compile(
     r"^(?:"
     r"appsettings(?:\.[^/]+)?\.json"
@@ -167,7 +168,7 @@ def render_env_value(value, collected_secrets):
     return value
 
 
-def validate_auth_config(auth, default_timeout=15):
+def validate_auth_config(auth: schemas.AuthConfig, default_timeout: int = 15) -> set[str]:
     if not isinstance(auth, dict):
         bad("INVALID_SUITE", "suite.auth 必须是对象")
     _validate_http_url(auth.get("url"), "INVALID_SUITE", "suite.auth.url 必须是有效的 HTTP(S) 地址")
@@ -186,6 +187,47 @@ def validate_auth_config(auth, default_timeout=15):
     if "noproxy" in auth and not isinstance(auth["noproxy"], bool):
         bad("INVALID_SUITE", "suite.auth.noproxy 必须为布尔值")
     return set(extract.keys())
+
+
+def _effective_origin(url: str) -> tuple[str, str, int]:
+    parts = urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port if parts.port is not None else (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+def _parse_allowed_auth_hosts() -> set[str]:
+    raw = os.environ.get(AUTH_ALLOWED_HOSTS_ENV, "")
+    allowed: set[str] = set()
+    for item in raw.split(","):
+        entry = item.strip().lower()
+        if not entry:
+            continue
+        if "*" in entry:
+            bad(
+                "AUTH_HOST_FORBIDDEN",
+                f"环境变量 {AUTH_ALLOWED_HOSTS_ENV} 禁止通配符（{entry}），须配置精确 host 或 host:port",
+            )
+        allowed.add(entry)
+    return allowed
+
+
+def validate_auth_host(auth_url: str, base_url: str) -> None:
+    """校验 suite.auth.url 主机边界：默认仅允许回环或与 base_url 严格同源，外部主机须命中环境变量白名单。"""
+    scheme, host, port = _effective_origin(auth_url)
+    if host in LOOPBACK_HOSTS:
+        return
+    if (scheme, host, port) == _effective_origin(base_url):
+        return
+    allowed = _parse_allowed_auth_hosts()
+    host_port = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    if host in allowed or host_port in allowed:
+        return
+    bad(
+        "AUTH_HOST_FORBIDDEN",
+        f"suite.auth.url 主机 {host_port} 未获授权；非回环且非同源认证端点须在环境变量 {AUTH_ALLOWED_HOSTS_ENV} 中配置精确 host 或 host:port",
+    )
 
 
 def template_refs(value):
@@ -408,7 +450,160 @@ def is_write_case(case):
     )
 
 
-def validate_plan(suite, *, allow_large=False):
+def _check_auth_ref(label: str, ref_var: str, auth_vars: set[str]) -> None:
+    if not auth_vars:
+        bad("INVALID_CASE", f"{label} 引用了 {{{{auth.{ref_var}}}}}，但未配置 suite.auth")
+    if ref_var not in auth_vars:
+        bad("INVALID_CASE", f"{label} 引用了 suite.auth.extract 中未声明的变量 {{{{auth.{ref_var}}}}}")
+
+
+def _validate_case_template_refs(cases, dep_map, extract_map, auth_vars: set[str]) -> None:
+    def ancestors(cid):
+        seen, stack = set(), list(dep_map.get(cid, ()))
+        while stack:
+            item = stack.pop()
+            if item not in seen:
+                seen.add(item)
+                stack.extend(dep_map.get(item, ()))
+        return seen
+
+    for case in cases:
+        refs = TEMPLATE.findall(case["path"])
+        if "headers" in case:
+            refs.extend(template_refs(case["headers"]))
+        if "body" in case:
+            refs.extend(template_refs(case["body"]))
+        if not refs:
+            continue
+        # 直接上游通常仅一项，跨级引用才追溯祖先，宽依赖只建一次索引。
+        direct = dep_map[case["id"]]
+        allowed_sources = set(direct) if len(direct) > 8 else direct
+        indirect = False
+        for ref_id, ref_var in refs:
+            if ref_id == "auth":
+                _check_auth_ref(f"Case {case['id']}", ref_var, auth_vars)
+                continue
+            if not indirect and ref_id not in allowed_sources:
+                allowed_sources = ancestors(case["id"])
+                indirect = True
+            if ref_id not in allowed_sources:
+                bad("INVALID_CASE", f"Case {case['id']} 引用了非前置依赖变量 {{{{{ref_id}.{ref_var}}}}}")
+            if ref_var not in extract_map.get(ref_id, ()):
+                bad("INVALID_CASE", f"Case {case['id']} 引用了未声明的提取变量 {{{{{ref_id}.{ref_var}}}}}")
+
+
+def _validate_cleanup_contract(contract) -> None:
+    if not isinstance(contract, dict):
+        bad("INVALID_CASE", "清理契约须为对象")
+    vmethod = str(contract.get("verify_method", "GET")).upper()
+    if vmethod not in ("GET", "POST"):
+        bad("INVALID_CASE", "清理契约 verify_method 仅支持 GET 或 POST")
+    c_keys = set(contract)
+    if vmethod == "GET":
+        valid_keys = c_keys in (
+            {"verify_path", "count_path"},
+            {"verify_path", "list_path"},
+            {"verify_path", "verify_method", "count_path"},
+            {"verify_path", "verify_method", "list_path"},
+        )
+        if (not valid_keys
+                or not all(isinstance(x, str) and x.strip() for x in contract.values())
+                or not contract["verify_path"].startswith("/") or contract["verify_path"].startswith("//")
+                or "{id}" not in owner_values(contract["verify_path"])):
+            bad("INVALID_CASE", "清理契约须预先指定含 {id} 的 verify_path 和数量或列表字段")
+        return
+    valid_keys = c_keys in (
+        {"verify_path", "verify_method", "verify_body", "count_path"},
+        {"verify_path", "verify_method", "verify_body", "list_path"},
+    )
+    field_key = "count_path" if "count_path" in contract else "list_path"
+    if (not valid_keys
+            or not isinstance(contract.get("verify_path"), str) or not contract["verify_path"].strip()
+            or not contract["verify_path"].startswith("/") or contract["verify_path"].startswith("//")
+            or not isinstance(contract.get(field_key), str) or not contract[field_key].strip()
+            or ("{id}" not in owner_values(contract["verify_path"])
+                and "{id}" not in body_owner_values(contract.get("verify_body")))):
+        bad("INVALID_CASE", "POST 清理契约须指定 verify_path、verify_body（路径或正文含精确 {id}）及数量或列表字段")
+
+
+def _validate_cleanup_plan(suite, known: set[str], writes: set[str], extract_map: dict, auth_vars: set[str]) -> set[str]:
+    covered: set[str] = set()
+    cleanup = suite.get("cleanup", [])
+    if not isinstance(cleanup, list):
+        bad("INVALID_SUITE", "suite.cleanup 必须是列表")
+    if not cleanup:
+        return covered
+    cleanup_ids = []
+    for item in cleanup:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not ID.fullmatch(item["id"]):
+            bad("INVALID_CASE", "清理用例必须是对象，且 id 为有效字符串")
+        if item["id"] in known:
+            bad("INVALID_SUITE", f"清理用例 id 与业务用例冲突：{item['id']}")
+        cleanup_ids.append(item["id"])
+    if len(cleanup_ids) != len(set(cleanup_ids)):
+        bad("INVALID_SUITE", "cleanup 用例 id 必须唯一")
+    seen_cleanup: set[str] = set()
+    for item in cleanup:
+        validate_case(item, seen_cleanup, is_cleanup=True, business_ids=known)
+        if "cleanup_contract" in item:
+            _validate_cleanup_contract(item["cleanup_contract"])
+        header_rows(item.get("headers"))
+        request_body(item)
+        timeout = item.get("timeout_seconds", suite.get("timeout_seconds", 15))
+        if type(timeout) is not int or not 1 <= timeout <= 300:
+            bad("INVALID_CASE", "超时必须为 1～300 秒")
+        extract_map[item["id"]] = set((item.get("extract") or {}).keys())
+        triggers = set(item.get("run_if_passed", []))
+        ext_trigger_refs = []
+        for expr in item.get("run_if_extracted", []):
+            ref_id, ref_var = expr.split(".", 1)
+            if ref_id not in known and ref_id not in seen_cleanup:
+                bad("INVALID_CASE", f"Cleanup {item['id']} 的 run_if_extracted 引用了未知前置用例 {ref_id}")
+            if ref_var not in extract_map.get(ref_id, ()):
+                bad("INVALID_CASE", f"Cleanup {item['id']} 的 run_if_extracted 引用了未声明的提取变量 {expr}")
+            ext_trigger_refs.append(ref_id)
+        allowed_refs = triggers | seen_cleanup | set(ext_trigger_refs)
+        for ref_id, ref_var in template_refs([item["path"], item.get("headers"), item.get("body")]):
+            if ref_id == "auth":
+                _check_auth_ref(f"Cleanup {item['id']}", ref_var, auth_vars)
+                continue
+            if ref_id not in allowed_refs:
+                bad("INVALID_CASE", f"Cleanup {item['id']} 引用了未声明归属前置的变量 {{{{{ref_id}.{ref_var}}}}}")
+            if ref_var not in extract_map.get(ref_id, ()):
+                bad("INVALID_CASE", f"Cleanup {item['id']} 引用了未声明的提取变量 {{{{{ref_id}.{ref_var}}}}}")
+        linked = (triggers | set(ext_trigger_refs)) & writes
+        if linked:
+            if "retry_cleanup" in item:
+                bad("INVALID_CASE", "历史重试不能兼作本轮清理")
+            rule = item.get("cleanup_contract")
+            if not rule or "resolves_cleanup" in item or item["method"].upper() not in ("DELETE", "POST", "PATCH", "PUT"):
+                bad("CLEANUP_REQUIRED", "写入须关联清理请求和零残留回查契约")
+            field = rule.get("count_path", rule.get("list_path"))
+            if field.split(".")[-1].lower() in ("code", "errcode", "status"):
+                bad("INVALID_CASE", "回查字段必须代表剩余数量或列表")
+            path_refs = template_refs(item["path"])
+            body_refs = template_refs(item.get("body"))
+            path_ok = (len(path_refs) == 1 and linked == {path_refs[0][0]}
+                       and "{{" + ".".join(path_refs[0]) + "}}" in owner_values(item["path"]))
+            body_ok = (len(body_refs) == 1 and linked == {body_refs[0][0]}
+                       and "{{" + ".".join(body_refs[0]) + "}}" in body_owner_values(item.get("body")))
+            if not (path_ok or body_ok):
+                bad("CLEANUP_REQUIRED", "按原写入提取的唯一标识关联清理路径或请求体精确字段（无 HTTP 删除接口时可在 service_verify.py 外层配置 cleanup_cmd）")
+            covered.update(linked)
+        elif "cleanup_contract" in item:
+            bad("CLEANUP_REQUIRED", "清理契约须绑定本轮写入")
+        elif item["method"].upper() == "POST" and "resolves_cleanup" in item:
+            # 原任务的摘要、归属、查询契约和零值断言由 validate_rechecks 继续核对。
+            if item["mode"] != "read_only" or not isinstance(item.get("residual_check"), dict):
+                bad("INVALID_CASE", "POST 核销须声明只读查询与残留条件")
+        elif item["method"].upper() not in ("GET", "HEAD", "OPTIONS"):
+            if item["method"].upper() != "DELETE" or not item.get("retry_cleanup"):
+                bad("CLEANUP_REQUIRED", "独立删除须关联历史残留编号 retry_cleanup")
+        seen_cleanup.add(item["id"])
+    return covered
+
+
+def validate_plan(suite: schemas.SuiteSpec, *, allow_large: bool = False) -> list[schemas.HttpCaseSpec]:
     """执行与草案合并共用无副作用的计划校验。"""
     cases = suite.get("cases")
     if not isinstance(cases, list) or not cases:
@@ -427,7 +622,7 @@ def validate_plan(suite, *, allow_large=False):
         ids.append(case["id"])
     if len(ids) != len(set(ids)):
         bad("INVALID_SUITE", "case ids must be unique")
-    auth_vars = set()
+    auth_vars: set[str] = set()
     if suite.get("auth") is not None:
         auth_vars = validate_auth_config(suite["auth"], suite.get("timeout_seconds", 15))
         if "auth" in ids:
@@ -437,7 +632,7 @@ def validate_plan(suite, *, allow_large=False):
         if not isinstance(reason, str) or not reason.strip():
             bad("INVALID_SUITE", "suite.fixture_fix_reason 必须是非空字符串")
     known = set(ids)
-    writes = set()
+    writes: set[str] = set()
     extract_map, dep_map = {}, {}
     for case in cases:
         validate_case(case, known)
@@ -450,150 +645,8 @@ def validate_plan(suite, *, allow_large=False):
     if suite.get("transport", "curl") != "curl":
         bad("INVALID_SUITE", "transport 仅支持 curl")
     order = serial_order(cases)
-    # 校验业务用例之间的变量引用必须来自前置依赖且已声明 extract。
-    def ancestors(cid):
-        seen, stack = set(), list(dep_map.get(cid, ()))
-        while stack:
-            item = stack.pop()
-            if item not in seen:
-                seen.add(item)
-                stack.extend(dep_map.get(item, ()))
-        return seen
-
-    def _check_auth_ref(label, ref_var):
-        if not auth_vars:
-            bad("INVALID_CASE", f"{label} 引用了 {{{{auth.{ref_var}}}}}，但未配置 suite.auth")
-        if ref_var not in auth_vars:
-            bad("INVALID_CASE", f"{label} 引用了 suite.auth.extract 中未声明的变量 {{{{auth.{ref_var}}}}}")
-
-    for case in cases:
-        refs = TEMPLATE.findall(case["path"])
-        if "headers" in case:
-            refs.extend(template_refs(case["headers"]))
-        if "body" in case:
-            refs.extend(template_refs(case["body"]))
-        if not refs:
-            continue
-        # 直接上游通常仅一项，跨级引用才追溯祖先，宽依赖只建一次索引。
-        direct = dep_map[case["id"]]
-        allowed_sources = set(direct) if len(direct) > 8 else direct
-        indirect = False
-        for ref_id, ref_var in refs:
-            if ref_id == "auth":
-                _check_auth_ref(f"Case {case['id']}", ref_var)
-                continue
-            if not indirect and ref_id not in allowed_sources:
-                allowed_sources = ancestors(case["id"])
-                indirect = True
-            if ref_id not in allowed_sources:
-                bad("INVALID_CASE", f"Case {case['id']} 引用了非前置依赖变量 {{{{{ref_id}.{ref_var}}}}}")
-            if ref_var not in extract_map.get(ref_id, ()):
-                bad("INVALID_CASE", f"Case {case['id']} 引用了未声明的提取变量 {{{{{ref_id}.{ref_var}}}}}")
-
-    covered = set()
-    cleanup = suite.get("cleanup", [])
-    if not isinstance(cleanup, list):
-        bad("INVALID_SUITE", "suite.cleanup 必须是列表")
-    if cleanup:
-        cleanup_ids = []
-        for item in cleanup:
-            if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not ID.fullmatch(item["id"]):
-                bad("INVALID_CASE", "清理用例必须是对象，且 id 为有效字符串")
-            if item["id"] in known:
-                bad("INVALID_SUITE", f"清理用例 id 与业务用例冲突：{item['id']}")
-            cleanup_ids.append(item["id"])
-        if len(cleanup_ids) != len(set(cleanup_ids)):
-            bad("INVALID_SUITE", "cleanup 用例 id 必须唯一")
-        seen_cleanup = set()
-        for item in cleanup:
-            validate_case(item, seen_cleanup, is_cleanup=True, business_ids=known)
-            if "cleanup_contract" in item:
-                contract = item["cleanup_contract"]
-                if not isinstance(contract, dict):
-                    bad("INVALID_CASE", "清理契约须为对象")
-                vmethod = str(contract.get("verify_method", "GET")).upper()
-                if vmethod not in ("GET", "POST"):
-                    bad("INVALID_CASE", "清理契约 verify_method 仅支持 GET 或 POST")
-                c_keys = set(contract)
-                if vmethod == "GET":
-                    valid_keys = c_keys in (
-                        {"verify_path", "count_path"},
-                        {"verify_path", "list_path"},
-                        {"verify_path", "verify_method", "count_path"},
-                        {"verify_path", "verify_method", "list_path"},
-                    )
-                    if (not valid_keys
-                            or not all(isinstance(x, str) and x.strip() for x in contract.values())
-                            or not contract["verify_path"].startswith("/") or contract["verify_path"].startswith("//")
-                            or "{id}" not in owner_values(contract["verify_path"])):
-                        bad("INVALID_CASE", "清理契约须预先指定含 {id} 的 verify_path 和数量或列表字段")
-                else:
-                    valid_keys = c_keys in (
-                        {"verify_path", "verify_method", "verify_body", "count_path"},
-                        {"verify_path", "verify_method", "verify_body", "list_path"},
-                    )
-                    field_key = "count_path" if "count_path" in contract else "list_path"
-                    if (not valid_keys
-                            or not isinstance(contract.get("verify_path"), str) or not contract["verify_path"].strip()
-                            or not contract["verify_path"].startswith("/") or contract["verify_path"].startswith("//")
-                            or not isinstance(contract.get(field_key), str) or not contract[field_key].strip()
-                            or ("{id}" not in owner_values(contract["verify_path"])
-                                and "{id}" not in body_owner_values(contract.get("verify_body")))):
-                        bad("INVALID_CASE", "POST 清理契约须指定 verify_path、verify_body（路径或正文含精确 {id}）及数量或列表字段")
-            header_rows(item.get("headers"))
-            request_body(item)
-            timeout = item.get("timeout_seconds", suite.get("timeout_seconds", 15))
-            if type(timeout) is not int or not 1 <= timeout <= 300:
-                bad("INVALID_CASE", "超时必须为 1～300 秒")
-            extract_map[item["id"]] = set((item.get("extract") or {}).keys())
-            triggers = set(item.get("run_if_passed", []))
-            ext_trigger_refs = []
-            for expr in item.get("run_if_extracted", []):
-                ref_id, ref_var = expr.split(".", 1)
-                if ref_id not in known and ref_id not in seen_cleanup:
-                    bad("INVALID_CASE", f"Cleanup {item['id']} 的 run_if_extracted 引用了未知前置用例 {ref_id}")
-                if ref_var not in extract_map.get(ref_id, ()):
-                    bad("INVALID_CASE", f"Cleanup {item['id']} 的 run_if_extracted 引用了未声明的提取变量 {expr}")
-                ext_trigger_refs.append(ref_id)
-            allowed_refs = triggers | seen_cleanup | set(ext_trigger_refs)
-            for ref_id, ref_var in template_refs([item["path"], item.get("headers"), item.get("body")]):
-                if ref_id == "auth":
-                    _check_auth_ref(f"Cleanup {item['id']}", ref_var)
-                    continue
-                if ref_id not in allowed_refs:
-                    bad("INVALID_CASE", f"Cleanup {item['id']} 引用了未声明归属前置的变量 {{{{{ref_id}.{ref_var}}}}}")
-                if ref_var not in extract_map.get(ref_id, ()):
-                    bad("INVALID_CASE", f"Cleanup {item['id']} 引用了未声明的提取变量 {{{{{ref_id}.{ref_var}}}}}")
-            linked = (triggers | set(ext_trigger_refs)) & writes
-            if linked:
-                if "retry_cleanup" in item:
-                    bad("INVALID_CASE", "历史重试不能兼作本轮清理")
-                rule = item.get("cleanup_contract")
-                if not rule or "resolves_cleanup" in item or item["method"].upper() not in ("DELETE", "POST", "PATCH", "PUT"):
-                    bad("CLEANUP_REQUIRED", "写入须关联清理请求和零残留回查契约")
-                field = rule.get("count_path", rule.get("list_path"))
-                if field.split(".")[-1].lower() in ("code", "errcode", "status"):
-                    bad("INVALID_CASE", "回查字段必须代表剩余数量或列表")
-                path_refs = template_refs(item["path"])
-                body_refs = template_refs(item.get("body"))
-                path_ok = (len(path_refs) == 1 and linked == {path_refs[0][0]}
-                           and "{{" + ".".join(path_refs[0]) + "}}" in owner_values(item["path"]))
-                body_ok = (len(body_refs) == 1 and linked == {body_refs[0][0]}
-                           and "{{" + ".".join(body_refs[0]) + "}}" in body_owner_values(item.get("body")))
-                if not (path_ok or body_ok):
-                    bad("CLEANUP_REQUIRED", "按原写入提取的唯一标识关联清理路径或请求体精确字段（无 HTTP 删除接口时可在 service_verify.py 外层配置 cleanup_cmd）")
-                covered.update(linked)
-            elif "cleanup_contract" in item:
-                bad("CLEANUP_REQUIRED", "清理契约须绑定本轮写入")
-            elif item["method"].upper() == "POST" and "resolves_cleanup" in item:
-                # 原任务的摘要、归属、查询契约和零值断言由 validate_rechecks 继续核对。
-                if item["mode"] != "read_only" or not isinstance(item.get("residual_check"), dict):
-                    bad("INVALID_CASE", "POST 核销须声明只读查询与残留条件")
-            elif item["method"].upper() not in ("GET", "HEAD", "OPTIONS"):
-                if item["method"].upper() != "DELETE" or not item.get("retry_cleanup"):
-                    bad("CLEANUP_REQUIRED", "独立删除须关联历史残留编号 retry_cleanup")
-            seen_cleanup.add(item["id"])
-
+    _validate_case_template_refs(cases, dep_map, extract_map, auth_vars)
+    covered = _validate_cleanup_plan(suite, known, writes, extract_map, auth_vars)
     if writes - covered:
         if not (suite.get("_nested_service") is True and suite.get("_external_cleanup") is True):
             bad("CLEANUP_REQUIRED",
@@ -745,19 +798,8 @@ def run_case(executable, suite, case, deadline, extra_secrets=None):
         return row
 
 
-def _execute_case(executable, suite, case, deadline, extra_secrets=None):
-    started = time.perf_counter()
-    body_text = request_body(case)
-    headers = header_rows(case.get("headers"))
-    if case["method"].upper() == "HEAD" and body_text is not None:
-        # 不让调用方的 keep-alive 与 curl_command 追加的 close 冲突；报告使用实际上送的头。
-        headers = [(name, value) for name, value in headers if name.lower() != "connection"]
-        case = dict(case, headers=dict(headers))
-    command = curl_command(executable, suite, case, body_text)
+def _invoke_curl_case(command: list[str], body_text: str | None, timeout: int, deadline: float):
     remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return skipped_case(case, "整批超时")
-    timeout = case.get("timeout_seconds", suite.get("timeout_seconds", 15))
     try:
         result = subprocess.run(command, capture_output=True, check=False,
                                 input=body_text.encode("utf-8") if body_text is not None else None,
@@ -771,15 +813,105 @@ def _execute_case(executable, suite, case, deadline, extra_secrets=None):
         # 完整正文仍供断言；进入 JSON 解析前释放 curl 字节及切片副本。
         del raw, result
     except subprocess.TimeoutExpired:
-        exit_code = -1
-        status = None
-        stderr = "整批超时" if time.monotonic() >= deadline else "curl 执行超时"
-        raw_body = ""
+        return -1, None, "", ("整批超时" if time.monotonic() >= deadline else "curl 执行超时")
     except OSError as exc:
-        exit_code = 7 if isinstance(exc, ConnectionRefusedError) else -1
-        status = None
-        stderr = str(exc)
-        raw_body = ""
+        return (7 if isinstance(exc, ConnectionRefusedError) else -1), None, "", str(exc)
+    return exit_code, status, raw_body, stderr
+
+
+def _extract_case_vars(case: dict, parsed_body, checks: list[dict], secrets: set[str]) -> tuple[dict[str, str], list[str]]:
+    extracted: dict[str, str] = {}
+    extracted_secrets: list[str] = []
+    if not case.get("extract"):
+        return extracted, extracted_secrets
+    _, parsed = parsed_body
+    secret_names = set(case.get("extract_secret", []))
+    for var_name, expr in case["extract"].items():
+        found, val = json_path(parsed, expr) if parsed is not None else (False, None)
+        if not found or isinstance(val, bool) or not isinstance(val, (str, int, float)):
+            checks.append({
+                "name": f"extract {var_name} ({expr})",
+                "expected": "标量值",
+                "actual": "缺失或非标量",
+                "passed": False,
+            })
+        else:
+            text_val = str(val)
+            extracted[var_name] = text_val
+            if (var_name in secret_names or any(h in var_name.lower() for h in SECRET_VAR_HINTS)
+                    or any(h in expr.lower() for h in common.SENSITIVE_KEY_HINTS)):
+                extracted_secrets.append(text_val)
+                secrets.add(text_val)
+                text_val = "[REDACTED]"
+            checks.append({
+                "name": f"extract {var_name}",
+                "expected": "已提取",
+                "actual": text_val,
+                "passed": True,
+            })
+    return extracted, extracted_secrets
+
+
+def _safe_redact_value(value, secrets: set[str], path: str = "", budget: list[int] | None = None):
+    if path and any(hint in path.lower() for hint in common.SENSITIVE_KEY_HINTS):
+        return "***"
+    if isinstance(value, (dict, list)):
+        obj = isinstance(value, dict)
+        masked = {} if obj else []
+        for key, item in (value.items() if obj else enumerate(value)):
+            # 按序列化长度下界扣减，预览已满就停止复制；断言、选取和请求不设上限。
+            if budget is not None:
+                if budget[0] <= 0:
+                    break
+                budget[0] -= len(key) + 3 if obj else 1
+            if obj:
+                shown = common.redact_secrets(key, secrets, replacement="***") if secrets else key
+                masked[shown.encode("utf8", "backslashreplace").decode()] = _safe_redact_value(item, secrets, key, budget)
+            else:
+                masked.append(_safe_redact_value(item, secrets, budget=budget))
+        return masked
+    if isinstance(value, str):
+        value = common.redact_secrets(value, secrets, replacement="***")
+        value = value.encode("utf8", "backslashreplace").decode()
+    elif type(value) in (int, float) and str(value) in secrets:
+        return "***"
+    masked = configuration.mask_value(value)
+    if budget is not None and isinstance(masked, str):
+        budget[0] -= len(masked)
+    return masked
+
+
+def _redact_case_checks(checks: list[dict], secrets: set[str]) -> None:
+    for check in checks:
+        check["actual"] = _safe_redact_value(check["actual"], secrets, check["name"])
+        if check["name"] in ("response contains", "response not contains"):
+            prefix = "不含 " if check["name"] == "response not contains" else ""
+            fragment = check["expected"][len(prefix):]
+            _, value = parse_response(fragment)
+            if isinstance(value, (dict, list)):
+                check["expected"] = prefix + json.dumps(_safe_redact_value(value, secrets), ensure_ascii=False, separators=(",", ":"))
+            elif any(hint in key for key in re.findall(r'"([^"\n]+)"\s*:', fragment.lower())
+                     for hint in common.SENSITIVE_KEY_HINTS):
+                # 断言可只截取 JSON 的一部分，无法从片段确定敏感值的结束位置。
+                check["expected"] = prefix + "***"
+        if not check["name"].startswith("not_null "):
+            check["expected"] = _safe_redact_value(check["expected"], secrets, check["name"])
+        check["name"] = common.redact_text(check["name"], secrets)
+
+
+def _execute_case(executable: str, suite: schemas.SuiteSpec, case: schemas.HttpCaseSpec, deadline: float, extra_secrets=None) -> schemas.HttpCaseRow:
+    started = time.perf_counter()
+    body_text = request_body(case)
+    headers = header_rows(case.get("headers"))
+    if case["method"].upper() == "HEAD" and body_text is not None:
+        # 不让调用方的 keep-alive 与 curl_command 追加的 close 冲突；报告使用实际上送的头。
+        headers = [(name, value) for name, value in headers if name.lower() != "connection"]
+        case = dict(case, headers=dict(headers))
+    command = curl_command(executable, suite, case, body_text)
+    if deadline - time.monotonic() <= 0:
+        return skipped_case(case, "整批超时")
+    timeout = case.get("timeout_seconds", suite.get("timeout_seconds", 15))
+    exit_code, status, raw_body, stderr = _invoke_curl_case(command, body_text, timeout, deadline)
     elapsed = round((time.perf_counter() - started) * 1000)
     # 先合并全局、套件和本次请求的凭据，避免短值先替换后泄露长值尾部。
     secrets = common.RUNTIME_SECRETS.union(suite.get("redact", []), extra_secrets or ())
@@ -789,83 +921,13 @@ def _execute_case(executable, suite, case, deadline, extra_secrets=None):
     mask_body = bool(secrets) or "\\" in lower or any(hint in lower for hint in common.SENSITIVE_KEY_HINTS)
     parsed_body = parse_response(raw_body) if case.get("extract") or case.get("select") or mask_body else None
     checks = evaluate(case, status, raw_body, exit_code, stderr, parsed_body)
-    extracted = {}
-    extracted_secrets = []
-    if case.get("extract"):
-        _, parsed = parsed_body
-        secret_names = set(case.get("extract_secret", []))
-        for var_name, expr in case["extract"].items():
-            found, val = json_path(parsed, expr) if parsed is not None else (False, None)
-            if not found or isinstance(val, bool) or not isinstance(val, (str, int, float)):
-                checks.append({
-                    "name": f"extract {var_name} ({expr})",
-                    "expected": "标量值",
-                    "actual": "缺失或非标量",
-                    "passed": False,
-                })
-            else:
-                text_val = str(val)
-                extracted[var_name] = text_val
-                if (var_name in secret_names or any(h in var_name.lower() for h in SECRET_VAR_HINTS)
-                        or any(h in expr.lower() for h in common.SENSITIVE_KEY_HINTS)):
-                    extracted_secrets.append(text_val)
-                    secrets.add(text_val)
-                    text_val = "[REDACTED]"
-                checks.append({
-                    "name": f"extract {var_name}",
-                    "expected": "已提取",
-                    "actual": text_val,
-                    "passed": True,
-                })
-
-    def safe(value, path="", budget=None):
-        if path and any(hint in path.lower() for hint in common.SENSITIVE_KEY_HINTS):
-            return "***"
-        if isinstance(value, (dict, list)):
-            obj = isinstance(value, dict)
-            masked = {} if obj else []
-            for key, item in (value.items() if obj else enumerate(value)):
-                # 按序列化长度下界扣减，预览已满就停止复制；断言、选取和请求不设上限。
-                if budget is not None:
-                    if budget[0] <= 0:
-                        break
-                    budget[0] -= len(key) + 3 if obj else 1
-                if obj:
-                    shown = common.redact_secrets(key, secrets, replacement="***") if secrets else key
-                    masked[shown.encode("utf8", "backslashreplace").decode()] = safe(item, key, budget)
-                else:
-                    masked.append(safe(item, budget=budget))
-            return masked
-        if isinstance(value, str):
-            value = common.redact_secrets(value, secrets, replacement="***")
-            value = value.encode("utf8", "backslashreplace").decode()
-        elif type(value) in (int, float) and str(value) in secrets:
-            return "***"
-        masked = configuration.mask_value(value)
-        if budget is not None and isinstance(masked, str):
-            budget[0] -= len(masked)
-        return masked
-
-    for check in checks:
-        check["actual"] = safe(check["actual"], check["name"])
-        if check["name"] in ("response contains", "response not contains"):
-            prefix = "不含 " if check["name"] == "response not contains" else ""
-            fragment = check["expected"][len(prefix):]
-            _, value = parse_response(fragment)
-            if isinstance(value, (dict, list)):
-                check["expected"] = prefix + json.dumps(safe(value), ensure_ascii=False, separators=(",", ":"))
-            elif any(hint in key for key in re.findall(r'"([^"\n]+)"\s*:', fragment.lower())
-                     for hint in common.SENSITIVE_KEY_HINTS):
-                # 断言可只截取 JSON 的一部分，无法从片段确定敏感值的结束位置。
-                check["expected"] = prefix + "***"
-        if not check["name"].startswith("not_null "):
-            check["expected"] = safe(check["expected"], check["name"])
-        check["name"] = common.redact_text(check["name"], secrets)
+    extracted, extracted_secrets = _extract_case_vars(case, parsed_body, checks, secrets)
+    _redact_case_checks(checks, secrets)
 
     # 按完整字段遮盖再截断。文本中连续替换会缩短前文，有凭据时不能预先切断原文。
     if (mask_body or extracted_secrets) and isinstance(parsed_body[1], (dict, list)):
         budget = [8193]
-        preview = json.dumps(safe(parsed_body[1], budget=budget), ensure_ascii=False, separators=(",", ":"))
+        preview = json.dumps(_safe_redact_value(parsed_body[1], secrets, budget=budget), ensure_ascii=False, separators=(",", ":"))
         truncated = budget[0] <= 0
     else:
         preview = raw_body if secrets else raw_body[:8193]
@@ -877,7 +939,7 @@ def _execute_case(executable, suite, case, deadline, extra_secrets=None):
     if isinstance(request, str):
         _, request = parse_response(request)
     if isinstance(request, (dict, list)):
-        body_text = json.dumps(safe(request), ensure_ascii=False, separators=(",", ":"))
+        body_text = json.dumps(_safe_redact_value(request, secrets), ensure_ascii=False, separators=(",", ":"))
     safe_request = redact(body_text or "", secrets)
     safe_stderr = redact(stderr, secrets)
     passed = bool(checks) and all(check["passed"] for check in checks)
@@ -905,7 +967,7 @@ def _execute_case(executable, suite, case, deadline, extra_secrets=None):
         selected = {}
         for path in case["select"]:
             found, value = json_path(parsed, path)
-            selected[common.redact_secrets(path, secrets, replacement="***")] = safe(value, path) if found else "<MISSING>"
+            selected[common.redact_secrets(path, secrets, replacement="***")] = _safe_redact_value(value, secrets, path) if found else "<MISSING>"
         row["selected"] = selected
     if extracted:
         row["_extracted"] = extracted
@@ -944,12 +1006,13 @@ def verify_removal(executable, suite, item, row, owner, deadline, secrets):
         row["result"] = "failed"
 
 
-def run_auth(executable, suite, deadline):
+def run_auth(executable: str, suite: schemas.SuiteSpec, deadline: float) -> tuple[dict[str, str], list[str]]:
     """在执行业务用例前按 suite.auth 向独立认证端点获取令牌；所有凭据与提取值仅驻留内存并强制脱敏。"""
     auth = suite["auth"]
     auth_secrets = []
     url = render_env_value(auth["url"], auth_secrets)
     _validate_http_url(url, "AUTH_FAILED", "解析环境变量后的认证地址必须是合法 HTTP(S) URL")
+    validate_auth_host(url, suite["base_url"])
     headers = render_env_value(auth.get("headers"), auth_secrets) if auth.get("headers") is not None else None
     auth_secrets.extend(_collect_header_secrets(header_rows(headers)))
     body = render_env_value(auth.get("body"), auth_secrets) if "body" in auth else None
@@ -997,7 +1060,12 @@ def run_auth(executable, suite, deadline):
     return extracted, auth_secrets
 
 
-def run_suite(executable, suite, *, prefetched_auth=None):
+def run_suite(
+    executable: str,
+    suite: schemas.SuiteSpec,
+    *,
+    prefetched_auth: tuple[dict[str, str], list[str]] | None = None,
+) -> tuple[list[schemas.HttpCaseRow], list[schemas.HttpCaseRow]]:
     cases = suite["cases"]
     pending = {case["id"]: case for case in cases}
     results = {}
@@ -1538,13 +1606,26 @@ def prepare_input(root, payload, base_suite, export_suite, diagnostics=False):
     return suite, report_path, prepared
 
 
-def preflight(root, payload, base_suite=None, export_suite=None):
+def preflight(
+    root: str | Path,
+    payload: dict,
+    base_suite: str | None = None,
+    export_suite: str | None = None,
+) -> dict:
     """只读预检；正式执行仍会在报告锁内核实可变状态。"""
     suite, path, _ = prepare_input(root, payload, base_suite, export_suite)
     check_run(root, suite, path, dry_run=True)
 
 
-def execute(root, payload, *, details=False, base_suite=None, export_suite=None, diagnostics=False):
+def execute(
+    root: str | Path,
+    payload: dict,
+    *,
+    details: bool = False,
+    base_suite: str | None = None,
+    export_suite: str | None = None,
+    diagnostics: bool = False,
+) -> schemas.HttpSuiteResult:
     started = time.perf_counter() if diagnostics else None
     suite, report_path, prepared = prepare_input(root, payload, base_suite, export_suite, diagnostics)
     folder = root / ".lxl-skills" / "deliveries"
@@ -1557,7 +1638,153 @@ def execute(root, payload, *, details=False, base_suite=None, export_suite=None,
         bad(exc.code, str(exc))
 
 
-def prepare_run(root, suite, path, *, dry_run=False):
+def _case_plan_hash(case: dict, legacy: bool = False) -> str:
+    fields = [case["acceptance_id"], case["method"], case["path"], case["expected"],
+              case.get("depends_on", []), case.get("extract", {})]
+    if not legacy:
+        fields.extend([case["mode"], case.get("headers"), case.get("body"), "body" in case])
+    return evidence.digest(fields)
+
+
+def _case_assertion_hash(case: dict) -> str:
+    return evidence.digest([
+        case["acceptance_id"], case["method"], urlsplit(case["path"]).path, case["mode"], case["expected"],
+        case.get("depends_on", []), case.get("extract", {}),
+    ])
+
+
+def _reconcile_prior_run(
+    suite: schemas.SuiteSpec,
+    path: Path,
+    prior: dict,
+    task: str,
+    revision,
+    target: str,
+    config_sha: str,
+    environment: str,
+    binding,
+    plan: dict[str, str],
+    assertion_plan: dict[str, str],
+    case_by_id: dict[str, dict],
+    *,
+    dry_run: bool,
+) -> tuple[dict[str, str], dict[str, str], dict[str, str], list[schemas.HttpCaseRow]]:
+    fixture_fixes: dict[str, str] = {}
+    prior_rows: list[schemas.HttpCaseRow] = []
+    interrupted_service = bool(prior.get("service_pending") and prior.get("pending_sha256"))
+    if prior["report"] != suite["report"] or (not interrupted_service and not path.is_file()):
+        bad("INVALID_REPORT", "任务已绑定报告路径，不能另起同编号报告")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    if not interrupted_service and digest != prior["sha256"]:
+        bad("INVALID_REPORT", "当前报告已变更，不能覆盖或复用")
+    if prior["target"] != target and (prior["pending"] or revision == prior["revision"]):
+        bad("INVALID_REPORT", "验收目标不符，请先核清原任务")
+    if prior.get("service_pending"):
+        if (prior["target"] != target or prior.get("config_sha256") != config_sha
+                or not suite.get("_nested_service") or suite.get("incremental")):
+            bad("CLEANUP_PENDING", "外层验收待处理，请核对原服务及资源后在原目标全量重验")
+        if prior.get("external_pending") and not suite.get("_external_cleanup"):
+            bad("CLEANUP_PENDING", "上轮外层清理未核零，须配置原任务的 cleanup_cmd")
+    if prior["target"] == target and digest:
+        suite["_verified_prior"] = dict(task_id=task, previous_revision=prior["revision"], report_sha256=digest)
+    legacy = "config_sha256" not in prior
+    if (suite.get("incremental") or (prior["pending"] and not legacy)) and (
+            prior.get("config_sha256") != config_sha or prior.get("environment") != environment):
+        bad("INVALID_REPORT", "配置或环境变化，先核清原目标残留后全量重验")
+    if revision != prior["revision"]:
+        if suite.get("incremental"):
+            bad("INVALID_REPORT", "需求变更须全量重验")
+        preserve_previous_revision(path, suite, dry_run=dry_run)
+    elif suite.get("task_id"):
+        # 服务级验收绑定整个需求版本。仅重跑内层会遗漏辅助核查和停服结果。
+        if prior.get("service_required") and suite.get("_nested_service") is not True:
+            bad("SERVICE_REQUIRED", "本版本已绑定服务验收，请用 service_verify 重验完整流程")
+        original = prior["plan"]
+        if suite.get("incremental"):
+            if suite.get("report_sha256") != digest or binding != prior["binding"]:
+                bad("INVALID_REPORT", "增量重验缺少匹配的摘要或检查点")
+            for key, deps in prior["dependencies"].items():
+                if key not in plan and plan.keys() & set(deps):
+                    bad("INVALID_SUITE", f"请同时重验关联用例 {key}")
+            prior_rows = prior["rows"]
+            suite["_previous_dependencies"] = prior["dependencies"]
+            suite.setdefault("delivery", prior["delivery"])
+        elif original.keys() - plan.keys():
+            bad("COVERAGE_MISSING", f"缺失必验项：{sorted(original.keys() - plan.keys())}")
+        compare = {x["id"]: _case_plan_hash(x, True) for x in suite["cases"]} if legacy else plan
+        changed = sorted(x for x in original.keys() & plan.keys()
+                         if original[x] is not None and original[x] != compare[x])
+        if changed:
+            prior_status = {r.get("case_id"): r.get("result") for r in prior.get("rows", []) if isinstance(r, dict)}
+            prior_assertions = prior.get("assertion_plan") or {}
+            suite_fix_reason = suite.get("fixture_fix_reason")
+            disallowed = []
+            for cid in changed:
+                reason = case_by_id[cid].get("fixture_fix_reason") or suite_fix_reason
+                can_fix = (
+                    not suite.get("incremental")
+                    and prior_status.get(cid) == "failed"
+                    and cid in prior_assertions
+                    and prior_assertions[cid] == assertion_plan[cid]
+                    and isinstance(reason, str) and reason.strip()
+                )
+                if can_fix:
+                    fixture_fixes[cid] = reason.strip()
+                else:
+                    disallowed.append(cid)
+            if disallowed:
+                bad("PLAN_CHANGED", f"用例 {disallowed} 的依赖、请求或断言变化，恢复原计划或重新确认后升版全量重验")
+        plan = {**original, **plan}
+        assertion_plan = {**(prior.get("assertion_plan") or {}), **assertion_plan}
+        fixture_fixes = {**(prior.get("fixture_fixes") or {}), **fixture_fixes}
+    suite.update(_pending=prior["pending"], _owners=prior["owners"], _prior_sha=digest,
+                 _previous_cleanup_raw=prior["history"], _contracts=prior["contracts"])
+    return plan, assertion_plan, fixture_fixes, prior_rows
+
+
+def _validate_fresh_run(suite: schemas.SuiteSpec, path: Path, revision, plan: dict[str, str], *, dry_run: bool) -> None:
+    if path.exists() and b"verification_run: " in path.read_bytes().partition(b"---" + bytes([10]) + b"#")[0][:1024]:
+        bad("INVALID_REPORT", "缺少结构化验收记录，禁止回退旧报告")
+    if path.exists() and not suite.get("incremental"):
+        preserve_previous_revision(path, suite, dry_run=dry_run)
+    if suite.get("incremental"):
+        bad("INVALID_REPORT", "缺少可复用的请求和配置摘要，请全量重验")
+    if path.exists() and suite.get("task_id"):
+        # 旧版没有请求摘要，按原报告中所有必验编号全量迁移。
+        old = path.read_text(encoding="utf8")
+        if f"requirement_revision: {revision}" in old.splitlines()[:5]:
+            body = old.partition(chr(10) + "## 测试结果" + chr(10))[2]
+            business = body.partition(chr(10) + "## 清理结果" + chr(10))[0]
+            ids = {line.split(" ", 1)[0].removeprefix("<details><summary>")
+                   for line in business.splitlines() if line.startswith("<details><summary>")}
+            if ids - plan.keys():
+                bad("COVERAGE_MISSING", "迁移旧报告须覆盖已有业务用例")
+
+
+def _freeze_cleanup_contracts(suite: schemas.SuiteSpec, prior: dict | None, revision) -> dict[str, str]:
+    # 预先登记核销契约，避免同版本重跑时临时更换计数含义。
+    frozen = dict(prior.get("cleanup_plan", {})) if prior and prior["revision"] == revision else {}
+    for item in suite.get("cleanup", []):
+        if "resolves_cleanup" in item:
+            continue
+        key = item["id"]
+        contract = item.get("cleanup_contract")
+        if contract and key in frozen and frozen[key] != evidence.digest(contract):
+            bad("PLAN_CHANGED", "清理契约变化须重新确认")
+        if contract:
+            frozen[key] = evidence.digest(contract)
+        elif key in frozen and any(item.get(x) for x in ("run_if_passed", "run_if_extracted")):
+            bad("PLAN_CHANGED", "创建关联的清理不能移除原回查契约")
+    return frozen
+
+
+def prepare_run(
+    root: Path,
+    suite: schemas.SuiteSpec,
+    path: Path,
+    *,
+    dry_run: bool = False,
+) -> list[schemas.HttpCaseRow]:
     """验收范围按版本冻结。无任务编号的临时套件不得作为正式交付凭证。"""
     task = suite.get("task_id") or path.stem
     revision = suite.get("requirement_revision")
@@ -1575,125 +1802,21 @@ def prepare_run(root, suite, path, *, dry_run=False):
     config_sha = evidence.config_digest(root, suite["config_source"])
     environment = evidence.digest([suite.get("environment_id"), suite.get("_service_context"), suite.get("noproxy")])
 
-    def case_hash(x, legacy=False):
-        fields = [x["acceptance_id"], x["method"], x["path"], x["expected"],
-                  x.get("depends_on", []), x.get("extract", {})]
-        if not legacy:
-            fields.extend([x["mode"], x.get("headers"), x.get("body"), "body" in x])
-        return evidence.digest(fields)
-
-    def assertion_hash(x):
-        return evidence.digest([
-            x["acceptance_id"], x["method"], urlsplit(x["path"]).path, x["mode"], x["expected"],
-            x.get("depends_on", []), x.get("extract", {}),
-        ])
-
-    plan = {x["id"]: case_hash(x) for x in suite["cases"]}
-    assertion_plan = {x["id"]: assertion_hash(x) for x in suite["cases"]}
+    plan = {x["id"]: _case_plan_hash(x) for x in suite["cases"]}
+    assertion_plan = {x["id"]: _case_assertion_hash(x) for x in suite["cases"]}
     case_by_id = {x["id"]: x for x in suite["cases"]}
-    fixture_fixes = {}
-    prior_rows = []
+    fixture_fixes: dict[str, str] = {}
+    prior_rows: list[schemas.HttpCaseRow] = []
     if suite.get("incremental") and (not suite.get("task_id") or not revision):
         bad("INVALID_REPORT", "增量重验须指定任务和需求版本")
     if prior:
-        interrupted_service = bool(prior.get("service_pending") and prior.get("pending_sha256"))
-        if prior["report"] != suite["report"] or (not interrupted_service and not path.is_file()):
-            bad("INVALID_REPORT", "任务已绑定报告路径，不能另起同编号报告")
-        digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
-        if not interrupted_service and digest != prior["sha256"]:
-            bad("INVALID_REPORT", "当前报告已变更，不能覆盖或复用")
-        if prior["target"] != target and (prior["pending"] or revision == prior["revision"]):
-            bad("INVALID_REPORT", "验收目标不符，请先核清原任务")
-        if prior.get("service_pending"):
-            if (prior["target"] != target or prior.get("config_sha256") != config_sha
-                    or not suite.get("_nested_service") or suite.get("incremental")):
-                bad("CLEANUP_PENDING", "外层验收待处理，请核对原服务及资源后在原目标全量重验")
-            if prior.get("external_pending") and not suite.get("_external_cleanup"):
-                bad("CLEANUP_PENDING", "上轮外层清理未核零，须配置原任务的 cleanup_cmd")
-        if prior["target"] == target and digest:
-            suite["_verified_prior"] = dict(task_id=task, previous_revision=prior["revision"], report_sha256=digest)
-        legacy = "config_sha256" not in prior
-        if (suite.get("incremental") or (prior["pending"] and not legacy)) and (
-                prior.get("config_sha256") != config_sha or prior.get("environment") != environment):
-            bad("INVALID_REPORT", "配置或环境变化，先核清原目标残留后全量重验")
-        if revision != prior["revision"]:
-            if suite.get("incremental"):
-                bad("INVALID_REPORT", "需求变更须全量重验")
-            preserve_previous_revision(path, suite, dry_run=dry_run)
-        elif suite.get("task_id"):
-            # 服务级验收绑定整个需求版本。仅重跑内层会遗漏辅助核查和停服结果。
-            if prior.get("service_required") and suite.get("_nested_service") is not True:
-                bad("SERVICE_REQUIRED", "本版本已绑定服务验收，请用 service_verify 重验完整流程")
-            original = prior["plan"]
-            if suite.get("incremental"):
-                if suite.get("report_sha256") != digest or binding != prior["binding"]:
-                    bad("INVALID_REPORT", "增量重验缺少匹配的摘要或检查点")
-                for key, deps in prior["dependencies"].items():
-                    if key not in plan and plan.keys() & set(deps):
-                        bad("INVALID_SUITE", f"请同时重验关联用例 {key}")
-                prior_rows = prior["rows"]
-                suite["_previous_dependencies"] = prior["dependencies"]
-                suite.setdefault("delivery", prior["delivery"])
-            elif original.keys() - plan.keys():
-                bad("COVERAGE_MISSING", f"缺失必验项：{sorted(original.keys() - plan.keys())}")
-            compare = {x["id"]: case_hash(x, True) for x in suite["cases"]} if legacy else plan
-            changed = sorted(x for x in original.keys() & plan.keys()
-                             if original[x] is not None and original[x] != compare[x])
-            if changed:
-                prior_status = {r.get("case_id"): r.get("result") for r in prior.get("rows", []) if isinstance(r, dict)}
-                prior_assertions = prior.get("assertion_plan") or {}
-                suite_fix_reason = suite.get("fixture_fix_reason")
-                disallowed = []
-                for cid in changed:
-                    reason = case_by_id[cid].get("fixture_fix_reason") or suite_fix_reason
-                    can_fix = (
-                        not suite.get("incremental")
-                        and prior_status.get(cid) == "failed"
-                        and cid in prior_assertions
-                        and prior_assertions[cid] == assertion_plan[cid]
-                        and isinstance(reason, str) and reason.strip()
-                    )
-                    if can_fix:
-                        fixture_fixes[cid] = reason.strip()
-                    else:
-                        disallowed.append(cid)
-                if disallowed:
-                    bad("PLAN_CHANGED", f"用例 {disallowed} 的依赖、请求或断言变化，恢复原计划或重新确认后升版全量重验")
-            plan = {**original, **plan}
-            assertion_plan = {**(prior.get("assertion_plan") or {}), **assertion_plan}
-            fixture_fixes = {**(prior.get("fixture_fixes") or {}), **fixture_fixes}
-        suite.update(_pending=prior["pending"], _owners=prior["owners"], _prior_sha=digest,
-                     _previous_cleanup_raw=prior["history"], _contracts=prior["contracts"])
+        plan, assertion_plan, fixture_fixes, prior_rows = _reconcile_prior_run(
+            suite, path, prior, task, revision, target, config_sha, environment,
+            binding, plan, assertion_plan, case_by_id, dry_run=dry_run,
+        )
     else:
-        if path.exists() and b"verification_run: " in path.read_bytes().partition(b"---" + bytes([10]) + b"#")[0][:1024]:
-            bad("INVALID_REPORT", "缺少结构化验收记录，禁止回退旧报告")
-        if path.exists() and not suite.get("incremental"):
-            preserve_previous_revision(path, suite, dry_run=dry_run)
-        if suite.get("incremental"):
-            bad("INVALID_REPORT", "缺少可复用的请求和配置摘要，请全量重验")
-        if path.exists() and suite.get("task_id"):
-            # 旧版没有请求摘要，按原报告中所有必验编号全量迁移。
-            old = path.read_text(encoding="utf8")
-            if f"requirement_revision: {revision}" in old.splitlines()[:5]:
-                body = old.partition(chr(10) + "## 测试结果" + chr(10))[2]
-                business = body.partition(chr(10) + "## 清理结果" + chr(10))[0]
-                ids = {line.split(" ", 1)[0].removeprefix("<details><summary>")
-                       for line in business.splitlines() if line.startswith("<details><summary>")}
-                if ids - plan.keys():
-                    bad("COVERAGE_MISSING", "迁移旧报告须覆盖已有业务用例")
-    # 预先登记核销契约，避免同版本重跑时临时更换计数含义。
-    frozen = dict(prior.get("cleanup_plan", {})) if prior and prior["revision"] == revision else {}
-    for item in suite.get("cleanup", []):
-        if "resolves_cleanup" in item:
-            continue
-        key = item["id"]
-        contract = item.get("cleanup_contract")
-        if contract and key in frozen and frozen[key] != evidence.digest(contract):
-            bad("PLAN_CHANGED", "清理契约变化须重新确认")
-        if contract:
-            frozen[key] = evidence.digest(contract)
-        elif key in frozen and any(item.get(x) for x in ("run_if_passed", "run_if_extracted")):
-            bad("PLAN_CHANGED", "创建关联的清理不能移除原回查契约")
+        _validate_fresh_run(suite, path, revision, plan, dry_run=dry_run)
+    frozen = _freeze_cleanup_contracts(suite, prior, revision)
     suite["_fixture_fixes"] = fixture_fixes
     suite["_run"] = dict(schema=1, task=task, revision=revision, run=uuid.uuid4().hex,
                          config_source=suite["config_source"], config_sha256=config_sha, environment=environment,
@@ -1705,7 +1828,13 @@ def prepare_run(root, suite, path, *, dry_run=False):
     return prior_rows
 
 
-def check_run(root, suite, report_path, *, dry_run=False):
+def check_run(
+    root: Path,
+    suite: schemas.SuiteSpec,
+    report_path: Path,
+    *,
+    dry_run: bool = False,
+) -> list[schemas.HttpCaseRow]:
     if not isinstance(suite.get("delivery", ""), str):
         bad("INVALID_SUITE", "delivery 必须是 Markdown 文本")
     suite.pop("_previous_dependencies", None)
@@ -1716,6 +1845,8 @@ def check_run(root, suite, report_path, *, dry_run=False):
     suite.pop("_verified_prior", None)
     try:
         previous = prepare_run(root, suite, report_path, dry_run=dry_run)
+        if suite.get("auth") is not None and not ENV_TEMPLATE.search(suite["auth"]["url"]):
+            validate_auth_host(suite["auth"]["url"], suite["base_url"])
         validate_rechecks(suite)
     except SuiteError as exc:
         if "_verified_prior" in suite:

@@ -16,6 +16,7 @@ workflows/l2-full.md
 scripts/checkpoint.py
 scripts/lxl_checkpoint/__init__.py
 scripts/lxl_checkpoint/common.py
+scripts/lxl_checkpoint/schemas.py
 scripts/lxl_checkpoint/manifest.py
 scripts/lxl_checkpoint/flow.py
 scripts/lxl_checkpoint/interaction.py

@@ -21,11 +21,11 @@ import urllib.request
 from pathlib import Path
 
 if __package__:
-    from .lxl_checkpoint import deadlines, evidence, common, configuration
+    from .lxl_checkpoint import deadlines, evidence, common, configuration, schemas
     from .lxl_checkpoint.process_tree import start_service, stop_service, run_managed
     from .lxl_checkpoint.verification import json_equal, json_path as dot_lookup
 else:
-    from lxl_checkpoint import deadlines, evidence, common, configuration
+    from lxl_checkpoint import deadlines, evidence, common, configuration, schemas
     from lxl_checkpoint.process_tree import start_service, stop_service, run_managed
     from lxl_checkpoint.verification import json_equal, json_path as dot_lookup
 
@@ -313,6 +313,8 @@ def _python_env(dotnet_env=None) -> dict[str, str]:
 def _run_aux_cmd(cmd, cwd: str | None, *, env, timeout: float = 60.0,
                  redact_secrets: list[str] | None = None, capture_json=False) -> dict:
     if isinstance(cmd, str):
+        # 信任边界：此处仅执行用户/受控配置提供的 setup_cmd/verify_cmd/cleanup_cmd；
+        # 必须保留 shell=True 以兼容管道、重定向及 && 复合命令，无 shell 语法需求时优先传数组形式。
         proc = run_managed(cmd, shell=True, cwd=cwd, env=env, timeout=timeout)
     elif isinstance(cmd, list) and cmd:
         args = [str(x) for x in cmd]
@@ -727,10 +729,402 @@ def _run_recorded(args, spec, suite, task, project, bound):
                     result["failures"].append(common.redact_text(f"服务验收缓存写入失败：{exc}"))
 
 
-def _run_spec(args, spec, profile_applied=None):
-    diagnostics = getattr(args, "diagnostics", False)
-    run_started = time.perf_counter() if diagnostics else None
-    timing = {} if diagnostics else None
+def _preflight_nested_suite(
+    spec: schemas.ServiceVerifySpec,
+    cmd: list[str],
+    cwd: str,
+    ports: list[int],
+    ready: dict,
+    writes: bool,
+    has_cleanup_cmd: bool,
+    dotnet_env: dict[str, str] | None,
+):
+    http_suite_cfg = spec.get("http_suite")
+    if not http_suite_cfg:
+        return None, None, None, 0.0, False, writes
+    outer_timeout = suite_timeout(http_suite_cfg)
+    suite_root = http_suite_cfg.get("root") or spec.get("root") or cwd
+    suite_payload = dict(http_suite_cfg["payload"])
+    raw_suite = dict(suite_payload["suite"])
+    raw_suite["redact"] = list(raw_suite.get("redact", [])) + sorted(common.RUNTIME_SECRETS)
+    suite_cases = raw_suite.get("cases") if isinstance(raw_suite.get("cases"), list) else []
+    suite_has_writes = any(
+        isinstance(c, dict) and (
+            c.get("mode") == "write_isolated"
+            or (str(c.get("method") or "GET").upper() not in ("GET", "HEAD", "OPTIONS")
+                and not (str(c.get("method") or "GET").upper() == "POST" and c.get("mode") == "read_only"))
+        )
+        for c in suite_cases
+    )
+    if not suite_root:
+        bad("INVALID_INPUT", "http_suite 需要 root 或 cwd")
+    http_suite = _suite_api()
+    base_has_writes = False
+    base_has_http_cleanup = False
+    if http_suite_cfg.get("base_suite"):
+        try:
+            base_cases, base_cleanup = http_suite.load_base_suite(
+                http_suite.project_root(suite_root), http_suite_cfg["base_suite"], external=has_cleanup_cmd)
+        except (http_suite.SuiteError, common.StateError) as exc:
+            raise VerifyError(exc.code, str(exc)) from exc
+        base_has_writes = any(isinstance(c, dict) and http_suite.is_write_case(c) for c in base_cases)
+        base_has_http_cleanup = bool(base_cleanup)
+    # 仅当外层配置了 cleanup_cmd，且内层未自配 HTTP cleanup（或显式声明 data_writes=True）时，
+    # 才由外层托管嵌套 http_suite 写用例清理并强制核验 remaining=0，避免影响既有“内层 HTTP 清理 + 外层临时文件清理”用法。
+    raw_has_http_cleanup = (isinstance(raw_suite.get("cleanup"), list) and bool(raw_suite.get("cleanup"))) or base_has_http_cleanup
+    suite_external_cleanup = False
+    if has_cleanup_cmd and (not raw_has_http_cleanup or writes):
+        if suite_has_writes or base_has_writes:
+            writes = True
+        # 只做临时文件清理时，不能代替上轮的数据核零。
+        suite_external_cleanup = writes
+    context_fields = [cmd, cwd, ports, ready, writes, spec.get("env"), spec.get("environment_id"),
+                      *[spec.get(k) for k in ("setup_cmd", "verify_cmd", "cleanup_cmd",
+                                             "setup_cwd", "verify_cwd", "cleanup_cwd")]]
+    if dotnet_env is not None:
+        context_fields.append(dotnet_env)
+    context = evidence.digest(context_fields)
+    suite_payload["suite"] = dict(raw_suite, _nested_service=True, _service_context=context)
+    suite_payload["suite"]["_external_cleanup"] = suite_external_cleanup
+    try:
+        http_suite.preflight(http_suite.project_root(suite_root), suite_payload,
+                             http_suite_cfg.get("base_suite"), http_suite_cfg.get("export_suite"))
+    except (http_suite.SuiteError, common.StateError) as exc:
+        error = VerifyError(exc.code, str(exc))
+        error.recovery = getattr(exc, "recovery", None)
+        raise error from exc
+    return http_suite, suite_root, suite_payload, outer_timeout, suite_external_cleanup, writes
+
+
+def _probe_service_ready(
+    proc,
+    tcp_port: int,
+    tcp_timeout: float,
+    http_url: str | None,
+    http_method: str,
+    http_headers: dict,
+    http_body,
+    http_expect: list[int],
+    http_timeout: float,
+    http_retries: int,
+    retry_interval: float,
+    result: dict,
+    remaining,
+    t0: float,
+    process_started: float | None,
+    diagnostics: bool,
+    timing: dict | None,
+) -> tuple[bool, bool]:
+    # 2. 第一阶段：快速 TCP 端口就绪探测。
+    tcp_deadline = time.perf_counter() + remaining(tcp_timeout)
+    tcp_ok = False
+    while time.perf_counter() < tcp_deadline:
+        if proc.poll() is not None:
+            result["failures"].append(f"服务在 TCP 就绪前提前退出，exit_code={proc.returncode}")
+            break
+        if _tcp_connect_open(tcp_port, "127.0.0.1", socket.AF_INET, timeout=0.25) or (
+            socket.has_ipv6 and _tcp_connect_open(tcp_port, "::1", socket.AF_INET6, timeout=0.25)
+        ):
+            tcp_ok = True
+            result["process"]["tcp_ready_s"] = round(time.perf_counter() - t0, 2)
+            break
+        time.sleep(0.25)
+
+    if not tcp_ok and not result["failures"]:
+        result["failures"].append(f"TCP 端口 {tcp_port} 在 {tcp_timeout}s 内未就绪")
+    if diagnostics:
+        timing["tcp_probe"] = round((time.perf_counter() - process_started) * 1000, 3)
+
+    # 3. 第二阶段：可选 HTTP 探活（默认单次超时 15s，失败时记录真实原因）。
+    if diagnostics:
+        http_probe_started = time.perf_counter()
+    http_ok = True
+    if tcp_ok and http_url:
+        http_ok = False
+        last_probe = ""
+        for attempt in range(1, max(1, http_retries) + 1):
+            if proc.poll() is not None:
+                result["failures"].append(f"服务在 HTTP 探活阶段退出，exit_code={proc.returncode}")
+                break
+            code, _, err = _http_request(
+                http_url, method=http_method, headers=http_headers,
+                body=http_body, timeout=remaining(http_timeout),
+            )
+            if not err and code in http_expect:
+                http_ok = True
+                result["process"]["http_ready_s"] = round(time.perf_counter() - t0, 2)
+                break
+            last_probe = f"attempt={attempt} status={code} err={err or 'unexpected_status'}"
+            if attempt < http_retries:
+                time.sleep(remaining(retry_interval))
+        if not http_ok and not result["failures"]:
+            result["failures"].append(f"HTTP 探活失败 ({http_url}): {last_probe}")
+    if diagnostics:
+        timing["http_probe"] = round((time.perf_counter() - http_probe_started) * 1000, 3)
+    return tcp_ok, http_ok
+
+
+def _run_nested_http_suite(
+    args: argparse.Namespace,
+    http_suite_cfg: dict,
+    suite_root: str,
+    suite_payload: dict,
+    outer_timeout: float,
+    suite_external_cleanup: bool,
+    aux_env: dict[str, str] | None,
+    redact_secrets: list[str],
+    remaining,
+    result: dict,
+) -> None:
+    suite_script = Path(__file__).with_name("http_suite.py")
+    suite_cmd = [sys.executable, "-B", str(suite_script), "--root", str(suite_root), "--input", "-", "--nested-service"]
+    if suite_external_cleanup:
+        suite_cmd.append("--external-cleanup")
+    if http_suite_cfg.get("details"):
+        suite_cmd.append("--details")
+    if getattr(args, "diagnostics", False) or http_suite_cfg.get("diagnostics"):
+        suite_cmd.append("--diagnostics")
+    if http_suite_cfg.get("base_suite"):
+        suite_cmd.extend(["--base-suite", str(http_suite_cfg["base_suite"])])
+    if http_suite_cfg.get("export_suite"):
+        suite_cmd.extend(["--export-suite", str(http_suite_cfg["export_suite"])])
+    if remaining(outer_timeout) < outer_timeout:
+        raise TimeoutError("剩余预算不足以完成嵌套批测和清理，未启动批测")
+    sproc = run_managed(
+        suite_cmd,
+        input=json.dumps(suite_payload, ensure_ascii=False).encode("utf-8"),
+        env=aux_env,
+        timeout=outer_timeout,
+    )
+    decoded_out = common.decode_output_bytes(sproc.stdout)
+    try:
+        sjson = json.loads(decoded_out)
+    except json.JSONDecodeError:
+        sjson = {
+            "ok": False,
+            "raw_stdout": redact_text(decoded_out[-1000:], redact_secrets),
+            "raw_stderr": redact_text(common.decode_output_bytes(sproc.stderr)[-1000:], redact_secrets),
+        }
+    result["http_suite"] = sjson
+    if sproc.returncode != 0 or not sjson.get("ok") or (
+        isinstance(sjson.get("result"), dict) and sjson["result"].get("result") != "passed"
+    ):
+        result["failures"].append("http_suite 验收未通过")
+
+
+def _run_verification_phase(
+    args: argparse.Namespace,
+    spec: schemas.ServiceVerifySpec,
+    http_suite_cfg: dict | None,
+    suite_root: str | None,
+    suite_payload: dict | None,
+    outer_timeout: float,
+    suite_external_cleanup: bool,
+    default_base_url: str,
+    aux_env: dict[str, str] | None,
+    redact_secrets: list[str],
+    end: float,
+    remaining,
+    result: dict,
+    diagnostics: bool,
+    timing: dict | None,
+) -> None:
+    if diagnostics:
+        verification_started = time.perf_counter()
+        setup_started = time.perf_counter()
+    setup_cmd = spec.get("setup_cmd")
+    setup_ok = True
+    if setup_cmd:
+        setup_res = _run_aux_cmd(setup_cmd, cwd=spec["setup_cwd"], env=aux_env,
+                                 timeout=remaining(spec.get("setup_timeout", 60.0)),
+                                 redact_secrets=redact_secrets)
+        result["setup"] = setup_res
+        if not setup_res["ok"]:
+            setup_ok = False
+            result["failures"].append(f"setup_cmd 失败，exit_code={setup_res['exit_code']}")
+    if diagnostics:
+        timing["setup"] = round((time.perf_counter() - setup_started) * 1000, 3)
+
+    if setup_ok:
+        if diagnostics:
+            cases_started = time.perf_counter()
+        for case in spec.get("cases") or []:
+            remaining(1)
+            cres = _run_case(case, base_url=default_base_url, redact_secrets=redact_secrets, deadline=end)
+            result["cases"].append(cres)
+            if not cres["passed"]:
+                result["failures"].append(f"case[{cres['id']}]: {'; '.join(cres['errors'])}")
+        if diagnostics:
+            timing["cases"] = round((time.perf_counter() - cases_started) * 1000, 3)
+
+        if diagnostics:
+            suite_started = time.perf_counter()
+        if http_suite_cfg:
+            _run_nested_http_suite(
+                args, http_suite_cfg, suite_root, suite_payload, outer_timeout,
+                suite_external_cleanup, aux_env, redact_secrets, remaining, result,
+            )
+        if diagnostics:
+            timing["http_suite"] = round((time.perf_counter() - suite_started) * 1000, 3)
+
+        if diagnostics:
+            verify_started = time.perf_counter()
+        verify_cmd = spec.get("verify_cmd")
+        if verify_cmd and (not http_suite_cfg or (
+                result["http_suite"].get("ok")
+                and (result["http_suite"].get("result") or {}).get("result") == "passed")):
+            vres = _run_aux_cmd(verify_cmd, cwd=spec["verify_cwd"], env=aux_env,
+                                timeout=remaining(spec.get("verify_timeout", 120.0)),
+                                redact_secrets=redact_secrets)
+            result["verify_cmd"] = vres
+            if not vres["ok"]:
+                result["failures"].append(f"verify_cmd 失败，exit_code={vres['exit_code']}")
+        if diagnostics:
+            timing["verify_command"] = round((time.perf_counter() - verify_started) * 1000, 3)
+    if diagnostics:
+        timing["verification"] = round((time.perf_counter() - verification_started) * 1000, 3)
+
+
+def _cleanup_and_stop_service(
+    spec: schemas.ServiceVerifySpec,
+    proc,
+    ports: list[int],
+    stop_timeout: float,
+    writes: bool,
+    aux_env: dict[str, str] | None,
+    redact_secrets: list[str],
+    out_fh,
+    err_fh,
+    out_log: Path,
+    err_log: Path,
+    log_tail_lines: int,
+    result: dict,
+    diagnostics: bool,
+    timing: dict | None,
+) -> None:
+    # 5. 先清理业务测试数据，再终止进程树，最后核实所有端口释放。
+    if diagnostics:
+        cleanup_started = time.perf_counter()
+    cleanup_cmd = spec.get("cleanup_cmd")
+    if cleanup_cmd:
+        try:
+            cres = _run_aux_cmd(cleanup_cmd, cwd=spec["cleanup_cwd"], env=aux_env,
+                                timeout=float(spec.get("cleanup_timeout", 60.0)),
+                                redact_secrets=redact_secrets, capture_json=True)
+            counts = cres.pop("_json", None)
+            result["cleanup"] = cres
+            if (writes or result["cleanup_scope"]) and cres["ok"]:
+                if writes and (not isinstance(counts, dict) or not json_equal(counts.get("remaining"), 0)):
+                    result["failures"].append("未取得实测零残留证据")
+                elif writes:
+                    result["data_cleanup"] = "verified_zero"
+                    cres["remaining"] = 0
+                if not evidence.verify_scope(result["cleanup_scope"], counts):
+                    result["failures"].append("仍有未回查的清理范围，不能以本地核零代替")
+            if not cres["ok"]:
+                result["failures"].append(f"cleanup_cmd 失败，exit_code={cres['exit_code']}")
+        except Exception as exc:
+            result["cleanup"] = {"ok": False, "error": redact_text(str(exc), redact_secrets)}
+            result["failures"].append(f"cleanup_cmd 异常: {redact_text(str(exc), redact_secrets)}")
+    if diagnostics:
+        timing["cleanup"] = round((time.perf_counter() - cleanup_started) * 1000, 3)
+
+    if diagnostics:
+        stop_started = time.perf_counter()
+    if proc is not None:
+        try:
+            stop_info = stop_service(proc, stop_timeout)
+        except Exception as exc:
+            result["failures"].append(f"进程树停止异常：{type(exc).__name__}")
+            stop_info = dict(exited=False, exit_code=proc.poll(), method="unconfirmed")
+        if stop_info["method"] == "already_exited":
+            result["failures"].append(f"主动停服前服务已退出，exit_code={stop_info['exit_code']}")
+        result["process"]["exited"] = stop_info["exited"]
+        result["process"]["exit_code"] = stop_info["exit_code"]
+        result["process"]["stop_method"] = stop_info["method"]
+        if not stop_info["exited"]:
+            result["failures"].append("服务进程未能确认退出")
+    if diagnostics:
+        timing["process_stop"] = round((time.perf_counter() - stop_started) * 1000, 3)
+
+    for stream in (out_fh, err_fh):
+        try:
+            stream.close()
+        except OSError:
+            result["failures"].append("日志句柄关闭失败")
+
+    release_started = time.perf_counter()
+    release_deadline = release_started + stop_timeout
+    final_ports = []
+    while True:
+        final_ports = [inspect_port(p) for p in ports]
+        if all(s["released"] for s in final_ports) or time.perf_counter() >= release_deadline:
+            break
+        time.sleep(0.25)
+    result["ports_final"] = final_ports
+    result["ports_released"] = all(s["released"] for s in final_ports)
+    if not result["ports_released"]:
+        still = [s["port"] for s in final_ports if not s["released"]]
+        result["failures"].append(f"端口未确认释放: {still}")
+    if diagnostics:
+        timing["port_release"] = round((time.perf_counter() - release_started) * 1000, 3)
+
+    if result["failures"]:
+        result["service_out_tail"] = redact_text(_tail_file(out_log, log_tail_lines), redact_secrets)
+        result["service_err_tail"] = redact_text(_tail_file(err_log, log_tail_lines), redact_secrets)
+
+
+def _finalize_service_result(
+    result: dict,
+    http_suite_cfg: dict | None,
+    http_suite_mod,
+    suite_root: str | None,
+    suite_payload: dict | None,
+    profile_applied: dict | None,
+    registered,
+    bound_task: str | None,
+    diagnostics: bool,
+    run_started: float | None,
+    timing: dict | None,
+) -> schemas.ServiceVerifyResult:
+    if profile_applied:
+        result["profile_applied"] = profile_applied
+    if registered:
+        result["temporary_evidence"] = {"task": bound_task, "files": registered}
+    # 纯探活仍可成功，调用者可单独识别业务验证是否实际执行。
+    result["verification_sources"] = [key for key in ("cases", "http_suite", "verify_cmd") if result[key]]
+    result["passed"] = (
+        len(result["failures"]) == 0
+        and result["process"]["exited"]
+        and result["ports_released"]
+    )
+    if http_suite_cfg:
+        nested = (result.get("http_suite") or {}).get("result") or {}
+        deferred = nested.pop("_deferred_export", None)
+        root = Path(suite_root).resolve()
+        publish = None
+        if deferred and result["passed"]:
+            def publish():
+                return http_suite_mod.write_export(root, http_suite_cfg["export_suite"], deferred)
+        elif deferred:
+            nested["export_skipped"] = "外层验收未通过，保留原套件"
+        try:
+            evidence.finalize_service(root, suite_payload["suite"], result, publish)
+        except (common.StateError, http_suite_mod.SuiteError, OSError) as exc:
+            result["passed"] = False
+            result["failures"].append(f"服务验收记录未确认：{exc}")
+    if diagnostics:
+        timing["total"] = round((time.perf_counter() - run_started) * 1000, 3)
+        result["diagnostics"] = {"timing_ms": timing}
+    return result
+
+
+def _prepare_run_context(
+    spec: schemas.ServiceVerifySpec,
+    diagnostics: bool,
+    run_started: float | None,
+    timing: dict | None,
+) -> dict:
     if not isinstance(spec.get("cases", []), list):
         bad("INVALID_CASE", "cases 必须是数组")
     spec["cases"] = [normalize_case(case) for case in spec.get("cases", [])]
@@ -790,7 +1184,6 @@ def _run_spec(args, spec, profile_applied=None):
     if any(r["status"] != "verified_zero" for r in spec["_cleanup_scope"]) and not has_cleanup_cmd:
         bad("CLEANUP_REQUIRED", "存在未回查的清理范围，须配置 cleanup_cmd 逐项核实（仅校验残留归零，勿将业务断言失败混入退出码）")
     http_headers = ready.get("http_headers") or {}
-    http_body = ready.get("http_body")
     http_expect = ready.get("http_expect_status", [200])
     if not isinstance(http_expect, list):
         http_expect = [int(http_expect)]
@@ -798,66 +1191,11 @@ def _run_spec(args, spec, profile_applied=None):
     http_retries = int(ready.get("http_retries", 5))
     retry_interval = float(ready.get("retry_interval", 1.0))
     stop_timeout = float(spec.get("stop_timeout", 10.0))
-    log_tail_lines = int(spec.get("log_tail_lines", 30))
 
     http_suite_cfg = spec.get("http_suite")
-    suite_root = None
-    suite_payload = None
-    suite_external_cleanup = False
-    if http_suite_cfg:
-        outer_timeout = suite_timeout(http_suite_cfg)
-        suite_root = http_suite_cfg.get("root") or spec.get("root") or cwd
-        suite_payload = dict(http_suite_cfg["payload"])
-        raw_suite = dict(suite_payload["suite"])
-        raw_suite["redact"] = list(raw_suite.get("redact", [])) + sorted(common.RUNTIME_SECRETS)
-        suite_cases = raw_suite.get("cases") if isinstance(raw_suite.get("cases"), list) else []
-        suite_has_writes = any(
-            isinstance(c, dict) and (
-                c.get("mode") == "write_isolated"
-                or (str(c.get("method") or "GET").upper() not in ("GET", "HEAD", "OPTIONS")
-                    and not (str(c.get("method") or "GET").upper() == "POST" and c.get("mode") == "read_only"))
-            )
-            for c in suite_cases
-        )
-        if not suite_root:
-            bad("INVALID_INPUT", "http_suite 需要 root 或 cwd")
-        if __package__:
-            from . import http_suite
-        else:
-            import http_suite
-        base_has_writes = False
-        base_has_http_cleanup = False
-        if http_suite_cfg.get("base_suite"):
-            try:
-                base_cases, base_cleanup = http_suite.load_base_suite(
-                    http_suite.project_root(suite_root), http_suite_cfg["base_suite"], external=has_cleanup_cmd)
-            except (http_suite.SuiteError, common.StateError) as exc:
-                raise VerifyError(exc.code, str(exc)) from exc
-            base_has_writes = any(isinstance(c, dict) and http_suite.is_write_case(c) for c in base_cases)
-            base_has_http_cleanup = bool(base_cleanup)
-        # 仅当外层配置了 cleanup_cmd，且内层未自配 HTTP cleanup（或显式声明 data_writes=True）时，
-        # 才由外层托管嵌套 http_suite 写用例清理并强制核验 remaining=0，避免影响既有“内层 HTTP 清理 + 外层临时文件清理”用法。
-        raw_has_http_cleanup = (isinstance(raw_suite.get("cleanup"), list) and bool(raw_suite.get("cleanup"))) or base_has_http_cleanup
-        if has_cleanup_cmd and (not raw_has_http_cleanup or writes):
-            if suite_has_writes or base_has_writes:
-                writes = True
-            # 只做临时文件清理时，不能代替上轮的数据核零。
-            suite_external_cleanup = writes
-        context_fields = [cmd, cwd, ports, ready, writes, spec.get("env"), spec.get("environment_id"),
-                          *[spec.get(k) for k in ("setup_cmd", "verify_cmd", "cleanup_cmd",
-                                                 "setup_cwd", "verify_cwd", "cleanup_cwd")]]
-        if dotnet_env is not None:
-            context_fields.append(dotnet_env)
-        context = evidence.digest(context_fields)
-        suite_payload["suite"] = dict(raw_suite, _nested_service=True, _service_context=context)
-        suite_payload["suite"]["_external_cleanup"] = suite_external_cleanup
-        try:
-            http_suite.preflight(http_suite.project_root(suite_root), suite_payload,
-                                 http_suite_cfg.get("base_suite"), http_suite_cfg.get("export_suite"))
-        except (http_suite.SuiteError, common.StateError) as exc:
-            error = VerifyError(exc.code, str(exc))
-            error.recovery = getattr(exc, "recovery", None)
-            raise error from exc
+    http_suite_mod, suite_root, suite_payload, outer_timeout, suite_external_cleanup, writes = (
+        _preflight_nested_suite(spec, cmd, cwd, ports, ready, writes, has_cleanup_cmd, dotnet_env)
+    )
 
     bound_task = spec.get("task_id") or (suite_payload["suite"].get("task_id") if suite_payload else None)
     bound_root = spec.get("root") or suite_root or cwd
@@ -891,13 +1229,6 @@ def _run_spec(args, spec, profile_applied=None):
         bad("INVALID_INPUT", "超时必须是有限正数")
     if http_suite_cfg and budget <= outer_timeout:
         bad("INVALID_INPUT", "run_timeout 不足以完成嵌套套件及服务启动")
-    end = time.monotonic() + budget
-
-    def remaining(limit):
-        left = end - time.monotonic()
-        if left <= 0:
-            raise TimeoutError("整轮服务验收预算耗尽")
-        return min(float(limit), left)
 
     # 1. 启动前先核实端口空闲，避免误撞已有实例。
     pre_status = [inspect_port(p) for p in ports]
@@ -911,22 +1242,52 @@ def _run_spec(args, spec, profile_applied=None):
         timing["preflight"] = round((time.perf_counter() - run_started) * 1000, 3)
 
     needs_aux = http_suite_cfg or spec.get("setup_cmd") or spec.get("verify_cmd") or cleanup
-    aux_env = _python_env(dotnet_env) if needs_aux else None
-
     redact_secrets = [s for s in (spec.get("redact") or []) if isinstance(s, str) and s]
     redact_secrets.extend(_collect_secret_headers(http_headers))
-    default_base_url = spec.get("base_url") or f"http://127.0.0.1:{tcp_port}"
+    return {
+        "cmd": cmd, "env": env, "dotnet_env": dotnet_env, "cwd": cwd, "ports": ports,
+        "tcp_port": tcp_port, "tcp_timeout": tcp_timeout, "http_url": http_url,
+        "http_method": http_method, "http_headers": http_headers, "http_body": ready.get("http_body"),
+        "http_expect": http_expect, "http_timeout": http_timeout, "http_retries": http_retries,
+        "retry_interval": retry_interval, "stop_timeout": stop_timeout,
+        "log_tail_lines": int(spec.get("log_tail_lines", 30)), "writes": writes,
+        "http_suite_cfg": http_suite_cfg, "http_suite_mod": http_suite_mod,
+        "suite_root": suite_root, "suite_payload": suite_payload,
+        "outer_timeout": outer_timeout, "suite_external_cleanup": suite_external_cleanup,
+        "bound_task": bound_task, "registered": registered, "end": time.monotonic() + budget,
+        "aux_env": _python_env(dotnet_env) if needs_aux else None,
+        "redact_secrets": redact_secrets,
+        "default_base_url": spec.get("base_url") or f"http://127.0.0.1:{tcp_port}",
+    }
+
+
+def _run_spec(
+    args: argparse.Namespace,
+    spec: schemas.ServiceVerifySpec,
+    profile_applied: dict | None = None,
+) -> schemas.ServiceVerifyResult:
+    diagnostics = getattr(args, "diagnostics", False)
+    run_started = time.perf_counter() if diagnostics else None
+    timing = {} if diagnostics else None
+    ctx = _prepare_run_context(spec, diagnostics, run_started, timing)
+    end = ctx["end"]
+
+    def remaining(limit):
+        left = end - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("整轮服务验收预算耗尽")
+        return min(float(limit), left)
 
     result = {
         "passed": False,
         "execution": spec["_execution"],
         "cleanup_scope": spec["_cleanup_scope"],
         "process": {
-            "cmd": cmd,
-            "runtime": "dotnet" if dotnet_env is not None else "other",
-            "dotnet_environment": dotnet_env,
-            "cwd": cwd,
-            "ports": ports,
+            "cmd": ctx["cmd"],
+            "runtime": "dotnet" if ctx["dotnet_env"] is not None else "other",
+            "dotnet_environment": ctx["dotnet_env"],
+            "cwd": ctx["cwd"],
+            "ports": ctx["ports"],
             "started_at": None,
             "pid": None,
             "tcp_ready_s": None,
@@ -939,8 +1300,8 @@ def _run_spec(args, spec, profile_applied=None):
         "http_suite": None,
         "verify_cmd": None,
         "cleanup": None,
-        "data_writes": writes,
-        "data_cleanup": "pending" if writes else "none",
+        "data_writes": ctx["writes"],
+        "data_cleanup": "pending" if ctx["writes"] else "none",
         "ports_released": False,
         "ports_final": [],
         "failures": [],
@@ -955,265 +1316,54 @@ def _run_spec(args, spec, profile_applied=None):
         err_fh = err_log.open("w", encoding="utf-8", errors="replace")
         try:
             popen_kwargs = {
-                "cwd": cwd,
-                "env": env,
+                "cwd": ctx["cwd"],
+                "env": ctx["env"],
                 "stdin": subprocess.DEVNULL,
                 "stdout": out_fh,
                 "stderr": err_fh,
             }
             t0 = time.perf_counter()
             result["process"]["started_at"] = common.timestamp()
-            proc = start_service(cmd, **popen_kwargs)
+            proc = start_service(ctx["cmd"], **popen_kwargs)
             result["process"]["pid"] = proc.pid
+            process_started = time.perf_counter() if diagnostics else None
             if diagnostics:
-                process_started = time.perf_counter()
                 timing["process_start"] = round((process_started - t0) * 1000, 3)
 
-            # 2. 第一阶段：快速 TCP 端口就绪探测。
-            tcp_deadline = time.perf_counter() + remaining(tcp_timeout)
-            tcp_ok = False
-            while time.perf_counter() < tcp_deadline:
-                if proc.poll() is not None:
-                    result["failures"].append(f"服务在 TCP 就绪前提前退出，exit_code={proc.returncode}")
-                    break
-                if _tcp_connect_open(tcp_port, "127.0.0.1", socket.AF_INET, timeout=0.25) or (
-                    socket.has_ipv6 and _tcp_connect_open(tcp_port, "::1", socket.AF_INET6, timeout=0.25)
-                ):
-                    tcp_ok = True
-                    result["process"]["tcp_ready_s"] = round(time.perf_counter() - t0, 2)
-                    break
-                time.sleep(0.25)
-
-            if not tcp_ok and not result["failures"]:
-                result["failures"].append(f"TCP 端口 {tcp_port} 在 {tcp_timeout}s 内未就绪")
-            if diagnostics:
-                timing["tcp_probe"] = round((time.perf_counter() - process_started) * 1000, 3)
-
-            # 3. 第二阶段：可选 HTTP 探活（默认单次超时 15s，失败时记录真实原因）。
-            if diagnostics:
-                http_probe_started = time.perf_counter()
-            http_ok = True
-            if tcp_ok and http_url:
-                http_ok = False
-                last_probe = ""
-                for attempt in range(1, max(1, http_retries) + 1):
-                    if proc.poll() is not None:
-                        result["failures"].append(f"服务在 HTTP 探活阶段退出，exit_code={proc.returncode}")
-                        break
-                    code, _, err = _http_request(
-                        http_url, method=http_method, headers=http_headers,
-                        body=http_body, timeout=remaining(http_timeout),
-                    )
-                    if not err and code in http_expect:
-                        http_ok = True
-                        result["process"]["http_ready_s"] = round(time.perf_counter() - t0, 2)
-                        break
-                    last_probe = f"attempt={attempt} status={code} err={err or 'unexpected_status'}"
-                    if attempt < http_retries:
-                        time.sleep(remaining(retry_interval))
-                if not http_ok and not result["failures"]:
-                    result["failures"].append(f"HTTP 探活失败 ({http_url}): {last_probe}")
-            if diagnostics:
-                timing["http_probe"] = round((time.perf_counter() - http_probe_started) * 1000, 3)
+            tcp_ok, http_ok = _probe_service_ready(
+                proc, ctx["tcp_port"], ctx["tcp_timeout"], ctx["http_url"], ctx["http_method"],
+                ctx["http_headers"], ctx["http_body"], ctx["http_expect"], ctx["http_timeout"],
+                ctx["http_retries"], ctx["retry_interval"],
+                result, remaining, t0, process_started, diagnostics, timing,
+            )
 
             # 4. 执行 setup_cmd、内置 cases 与 verify_cmd。
-            if diagnostics:
-                verification_started = time.perf_counter()
             if tcp_ok and http_ok:
-                if diagnostics:
-                    setup_started = time.perf_counter()
-                setup_cmd = spec.get("setup_cmd")
-                setup_ok = True
-                if setup_cmd:
-                    setup_res = _run_aux_cmd(setup_cmd, cwd=spec["setup_cwd"], env=aux_env,
-                                             timeout=remaining(spec.get("setup_timeout", 60.0)),
-                                             redact_secrets=redact_secrets)
-                    result["setup"] = setup_res
-                    if not setup_res["ok"]:
-                        setup_ok = False
-                        result["failures"].append(f"setup_cmd 失败，exit_code={setup_res['exit_code']}")
-                if diagnostics:
-                    timing["setup"] = round((time.perf_counter() - setup_started) * 1000, 3)
-
-                if setup_ok:
-                    if diagnostics:
-                        cases_started = time.perf_counter()
-                    for case in spec.get("cases") or []:
-                        remaining(1)
-                        cres = _run_case(case, base_url=default_base_url, redact_secrets=redact_secrets, deadline=end)
-                        result["cases"].append(cres)
-                        if not cres["passed"]:
-                            result["failures"].append(f"case[{cres['id']}]: {'; '.join(cres['errors'])}")
-                    if diagnostics:
-                        timing["cases"] = round((time.perf_counter() - cases_started) * 1000, 3)
-
-                    if diagnostics:
-                        suite_started = time.perf_counter()
-                    if http_suite_cfg:
-                        suite_script = Path(__file__).with_name("http_suite.py")
-                        suite_cmd = [sys.executable, "-B", str(suite_script), "--root", str(suite_root), "--input", "-", "--nested-service"]
-                        if suite_external_cleanup:
-                            suite_cmd.append("--external-cleanup")
-                        if http_suite_cfg.get("details"):
-                            suite_cmd.append("--details")
-                        if getattr(args, "diagnostics", False) or http_suite_cfg.get("diagnostics"):
-                            suite_cmd.append("--diagnostics")
-                        if http_suite_cfg.get("base_suite"):
-                            suite_cmd.extend(["--base-suite", str(http_suite_cfg["base_suite"])])
-                        if http_suite_cfg.get("export_suite"):
-                            suite_cmd.extend(["--export-suite", str(http_suite_cfg["export_suite"])])
-                        if remaining(outer_timeout) < outer_timeout:
-                            raise TimeoutError("剩余预算不足以完成嵌套批测和清理，未启动批测")
-                        sproc = run_managed(
-                            suite_cmd,
-                            input=json.dumps(suite_payload, ensure_ascii=False).encode("utf-8"),
-                            env=aux_env,
-                            timeout=outer_timeout,
-                        )
-                        decoded_out = common.decode_output_bytes(sproc.stdout)
-                        try:
-                            sjson = json.loads(decoded_out)
-                        except json.JSONDecodeError:
-                            sjson = {
-                                "ok": False,
-                                "raw_stdout": redact_text(decoded_out[-1000:], redact_secrets),
-                                "raw_stderr": redact_text(common.decode_output_bytes(sproc.stderr)[-1000:], redact_secrets),
-                            }
-                        result["http_suite"] = sjson
-                        if sproc.returncode != 0 or not sjson.get("ok") or (
-                            isinstance(sjson.get("result"), dict) and sjson["result"].get("result") != "passed"
-                        ):
-                            result["failures"].append("http_suite 验收未通过")
-                    if diagnostics:
-                        timing["http_suite"] = round((time.perf_counter() - suite_started) * 1000, 3)
-
-                    if diagnostics:
-                        verify_started = time.perf_counter()
-                    verify_cmd = spec.get("verify_cmd")
-                    if verify_cmd and (not http_suite_cfg or (
-                            result["http_suite"].get("ok")
-                            and (result["http_suite"].get("result") or {}).get("result") == "passed")):
-                        vres = _run_aux_cmd(verify_cmd, cwd=spec["verify_cwd"], env=aux_env,
-                                            timeout=remaining(spec.get("verify_timeout", 120.0)),
-                                            redact_secrets=redact_secrets)
-                        result["verify_cmd"] = vres
-                        if not vres["ok"]:
-                            result["failures"].append(f"verify_cmd 失败，exit_code={vres['exit_code']}")
-                    if diagnostics:
-                        timing["verify_command"] = round((time.perf_counter() - verify_started) * 1000, 3)
-                if diagnostics:
-                    timing["verification"] = round((time.perf_counter() - verification_started) * 1000, 3)
+                _run_verification_phase(
+                    args, spec, ctx["http_suite_cfg"], ctx["suite_root"], ctx["suite_payload"],
+                    ctx["outer_timeout"], ctx["suite_external_cleanup"], ctx["default_base_url"],
+                    ctx["aux_env"], ctx["redact_secrets"], end, remaining, result, diagnostics, timing,
+                )
             elif diagnostics:
                 timing["verification"] = 0.0
         except subprocess.TimeoutExpired as exc:
             result["failures"].append(f"执行超时（{exc.timeout} 秒），已转入清理")
         except Exception as exc:
-            result["failures"].append(f"验收中断：{type(exc).__name__}：{redact_text(str(exc), redact_secrets)}")
+            result["failures"].append(f"验收中断：{type(exc).__name__}：{redact_text(str(exc), ctx['redact_secrets'])}")
         finally:
-            # 5. 先清理业务测试数据，再终止进程树，最后核实所有端口释放。
-            if diagnostics:
-                cleanup_started = time.perf_counter()
-            cleanup_cmd = spec.get("cleanup_cmd")
-            if cleanup_cmd:
-                try:
-                    cres = _run_aux_cmd(cleanup_cmd, cwd=spec["cleanup_cwd"], env=aux_env,
-                                        timeout=float(spec.get("cleanup_timeout", 60.0)),
-                                        redact_secrets=redact_secrets, capture_json=True)
-                    counts = cres.pop("_json", None)
-                    result["cleanup"] = cres
-                    if (writes or result["cleanup_scope"]) and cres["ok"]:
-                        if writes and (not isinstance(counts, dict) or not json_equal(counts.get("remaining"), 0)):
-                            result["failures"].append("未取得实测零残留证据")
-                        elif writes:
-                            result["data_cleanup"] = "verified_zero"
-                            cres["remaining"] = 0
-                        if not evidence.verify_scope(result["cleanup_scope"], counts):
-                            result["failures"].append("仍有未回查的清理范围，不能以本地核零代替")
-                    if not cres["ok"]:
-                        result["failures"].append(f"cleanup_cmd 失败，exit_code={cres['exit_code']}")
-                except Exception as exc:
-                    result["cleanup"] = {"ok": False, "error": redact_text(str(exc), redact_secrets)}
-                    result["failures"].append(f"cleanup_cmd 异常: {redact_text(str(exc), redact_secrets)}")
-            if diagnostics:
-                timing["cleanup"] = round((time.perf_counter() - cleanup_started) * 1000, 3)
+            _cleanup_and_stop_service(
+                spec, proc, ctx["ports"], ctx["stop_timeout"], ctx["writes"], ctx["aux_env"],
+                ctx["redact_secrets"], out_fh, err_fh, out_log, err_log, ctx["log_tail_lines"],
+                result, diagnostics, timing,
+            )
 
-            if diagnostics:
-                stop_started = time.perf_counter()
-            if proc is not None:
-                try:
-                    stop_info = stop_service(proc, stop_timeout)
-                except Exception as exc:
-                    result["failures"].append(f"进程树停止异常：{type(exc).__name__}")
-                    stop_info = dict(exited=False, exit_code=proc.poll(), method="unconfirmed")
-                if stop_info["method"] == "already_exited":
-                    result["failures"].append(f"主动停服前服务已退出，exit_code={stop_info['exit_code']}")
-                result["process"]["exited"] = stop_info["exited"]
-                result["process"]["exit_code"] = stop_info["exit_code"]
-                result["process"]["stop_method"] = stop_info["method"]
-                if not stop_info["exited"]:
-                    result["failures"].append("服务进程未能确认退出")
-            if diagnostics:
-                timing["process_stop"] = round((time.perf_counter() - stop_started) * 1000, 3)
-
-            for stream in (out_fh, err_fh):
-                try:
-                    stream.close()
-                except OSError:
-                    result["failures"].append("日志句柄关闭失败")
-
-            release_started = time.perf_counter()
-            release_deadline = release_started + stop_timeout
-            final_ports = []
-            while True:
-                final_ports = [inspect_port(p) for p in ports]
-                if all(s["released"] for s in final_ports) or time.perf_counter() >= release_deadline:
-                    break
-                time.sleep(0.25)
-            result["ports_final"] = final_ports
-            result["ports_released"] = all(s["released"] for s in final_ports)
-            if not result["ports_released"]:
-                still = [s["port"] for s in final_ports if not s["released"]]
-                result["failures"].append(f"端口未确认释放: {still}")
-            if diagnostics:
-                timing["port_release"] = round((time.perf_counter() - release_started) * 1000, 3)
-
-            if result["failures"]:
-                result["service_out_tail"] = redact_text(_tail_file(out_log, log_tail_lines), redact_secrets)
-                result["service_err_tail"] = redact_text(_tail_file(err_log, log_tail_lines), redact_secrets)
-
-    if profile_applied:
-        result["profile_applied"] = profile_applied
-    if registered:
-        result["temporary_evidence"] = {"task": bound_task, "files": registered}
-    # 纯探活仍可成功，调用者可单独识别业务验证是否实际执行。
-    result["verification_sources"] = [key for key in ("cases", "http_suite", "verify_cmd") if result[key]]
-    result["passed"] = (
-        len(result["failures"]) == 0
-        and result["process"]["exited"]
-        and result["ports_released"]
+    return _finalize_service_result(
+        result, ctx["http_suite_cfg"], ctx["http_suite_mod"], ctx["suite_root"], ctx["suite_payload"],
+        profile_applied, ctx["registered"], ctx["bound_task"], diagnostics, run_started, timing,
     )
-    if http_suite_cfg:
-        nested = (result.get("http_suite") or {}).get("result") or {}
-        deferred = nested.pop("_deferred_export", None)
-        root = Path(suite_root).resolve()
-        publish = None
-        if deferred and result["passed"]:
-            def publish():
-                return http_suite.write_export(root, http_suite_cfg["export_suite"], deferred)
-        elif deferred:
-            nested["export_skipped"] = "外层验收未通过，保留原套件"
-        try:
-            evidence.finalize_service(root, suite_payload["suite"], result, publish)
-        except (common.StateError, http_suite.SuiteError, OSError) as exc:
-            result["passed"] = False
-            result["failures"].append(f"服务验收记录未确认：{exc}")
-    if diagnostics:
-        timing["total"] = round((time.perf_counter() - run_started) * 1000, 3)
-        result["diagnostics"] = {"timing_ms": timing}
-    return result
 
 
-def op_template(args):
+def op_template(args: argparse.Namespace) -> dict:
     if args.mode == "l2":
         result = {
             "mode": "l2",
@@ -1394,30 +1544,19 @@ def _walk_project_files(root: Path, max_depth: int = 3) -> list[Path]:
     return collected
 
 
-def op_init_profile(args):
-    """只读探测项目技术栈、构建/启动命令、脱敏配置与端口，输出 profile.json 建议草案。"""
-    root = Path(args.root).resolve()
-    if not root.is_dir():
-        bad("INVALID_ROOT", f"项目目录不存在：{args.root}")
-
-    files = _walk_project_files(root, max_depth=3)
+def _detect_profile_stack(root: Path, files: list[Path], requested: str | None):
     slns = sorted(p for p in files if p.suffix.lower() == ".sln")
     csprojs = sorted(p for p in files if p.suffix.lower() == ".csproj")
     pkg_jsons = sorted(p for p in files if p.name == "package.json")
     appsettings = sorted(p for p in files if p.name.lower() == "appsettings.json")
     launch_settings = sorted(p for p in files if p.name.lower() == "launchsettings.json")
 
-    requested = getattr(args, "host", None)
-    if requested:
-        requested = requested.replace("\\", "/").removeprefix("./")
     if requested and not csprojs:
         bad("INVALID_INPUT", "未找到指定启动项目")
-    hosts = {}
-    commands = {}
-    notes = []
-    ports = []
-    config_sources = []
+    hosts: dict[str, tuple[Path, str]] = {}
+    commands: dict[str, str] = {}
     stack = "unknown"
+    selected_proj: Path | None = None
 
     if slns or csprojs:
         stack = "dotnet"
@@ -1432,21 +1571,26 @@ def op_init_profile(args):
         if requested and requested not in hosts:
             bad("INVALID_INPUT", f"请用 --host 指定候选项目：{list(hosts)}")
         if len(hosts) > 1 and not requested:
-            return {"root": str(root), "host_candidates": list(hosts),
+            return {
+                "early": {
+                    "root": str(root),
+                    "host_candidates": list(hosts),
                     "profile": {"schema_version": 1, "stack": stack},
-                    "hint": "存在多个启动项目，用 --host <项目相对路径.csproj> 指定后再生成画像"}
+                    "hint": "存在多个启动项目，用 --host <项目相对路径.csproj> 指定后再生成画像",
+                }
+            }
         if hosts:
-            proj_path, xml = hosts[requested] if requested else next(iter(hosts.values()))
-            appsettings = [p for p in appsettings if p.parent == proj_path.parent]
+            selected_proj, xml = hosts[requested] if requested else next(iter(hosts.values()))
+            appsettings = [p for p in appsettings if p.parent == selected_proj.parent]
             launch_settings = [p for p in launch_settings if p.parent in
-                               (proj_path.parent, proj_path.parent / "Properties")]
+                               (selected_proj.parent, selected_proj.parent / "Properties")]
             if not slns:
-                build_target = proj_path.relative_to(root).as_posix()
+                build_target = selected_proj.relative_to(root).as_posix()
             tfm_m = re.search(r"<TargetFramework>([^<]+)</TargetFramework>", xml)
             asm_m = re.search(r"<AssemblyName>([^<]+)</AssemblyName>", xml)
             tfm = tfm_m.group(1).strip() if tfm_m else "net8.0"
-            asm = asm_m.group(1).strip() if asm_m else proj_path.stem
-            host_rel = proj_path.parent.relative_to(root).as_posix()
+            asm = asm_m.group(1).strip() if asm_m else selected_proj.stem
+            host_rel = selected_proj.parent.relative_to(root).as_posix()
             dll_rel = f"{host_rel}/bin/Debug/{tfm}/{asm}.dll" if host_rel != "." else f"bin/Debug/{tfm}/{asm}.dll"
             commands["start"] = f"dotnet {dll_rel}"
         commands["build"] = f'dotnet build {build_target} --nologo -v q "-clp:Summary;ErrorsOnly"'
@@ -1468,6 +1612,25 @@ def op_init_profile(args):
     elif any(p.name in ("pyproject.toml", "requirements.txt") for p in files):
         stack = "python"
 
+    return {
+        "stack": stack,
+        "hosts": hosts,
+        "selected_proj": selected_proj,
+        "commands": commands,
+        "appsettings": appsettings,
+        "launch_settings": launch_settings,
+    }
+
+
+def _scan_profile_configs(
+    root: Path,
+    appsettings: list[Path],
+    launch_settings: list[Path],
+    commands: dict[str, str],
+) -> tuple[list[int], list[str], list[str]]:
+    ports: list[int] = []
+    config_sources: list[str] = []
+    notes: list[str] = []
     for cfg_path in appsettings[:3]:
         rel = cfg_path.relative_to(root).as_posix()
         config_sources.append(rel)
@@ -1499,14 +1662,14 @@ def op_init_profile(args):
                     ports.append(p)
         pgsql = masked.get("pgsqlConns")
         if isinstance(pgsql, list):
-            schemas = []
+            pg_schemas = []
             for item in pgsql:
                 if isinstance(item, dict) and isinstance(item.get("schemas"), list):
                     for s in item["schemas"]:
-                        if isinstance(s, str) and s not in schemas:
-                            schemas.append(s)
-            if schemas:
-                notes.append(f"PostgreSQL schemas: {', '.join(schemas)}")
+                        if isinstance(s, str) and s not in pg_schemas:
+                            pg_schemas.append(s)
+            if pg_schemas:
+                notes.append(f"PostgreSQL schemas: {', '.join(pg_schemas)}")
 
     # 仅在 appsettings.json 未配置监听端口时才回退扫描 launchSettings.json（忽略 IIS Express 端口）。
     candidates = []
@@ -1535,10 +1698,32 @@ def op_init_profile(args):
         commands["start"] += f' --urls "{";".join(urls)}"'
         if narrowed:
             notes.append("已将 launchSettings.json 中的通配监听地址限制为本机回环地址")
+    return ports, config_sources, notes
 
-    profile_draft = {"schema_version": 1, "stack": stack}
-    if hosts:
-        profile_draft["startup_project"] = proj_path.relative_to(root).as_posix()
+
+def op_init_profile(args: argparse.Namespace) -> dict:
+    """只读探测项目技术栈、构建/启动命令、脱敏配置与端口，输出 profile.json 建议草案。"""
+    root = Path(args.root).resolve()
+    if not root.is_dir():
+        bad("INVALID_ROOT", f"项目目录不存在：{args.root}")
+
+    files = _walk_project_files(root, max_depth=3)
+    requested = getattr(args, "host", None)
+    if requested:
+        requested = requested.replace("\\", "/").removeprefix("./")
+
+    detected = _detect_profile_stack(root, files, requested)
+    if "early" in detected:
+        return detected["early"]
+
+    commands = detected["commands"]
+    ports, config_sources, notes = _scan_profile_configs(
+        root, detected["appsettings"], detected["launch_settings"], commands
+    )
+
+    profile_draft = {"schema_version": 1, "stack": detected["stack"]}
+    if detected["hosts"] and detected["selected_proj"] is not None:
+        profile_draft["startup_project"] = detected["selected_proj"].relative_to(root).as_posix()
     if commands:
         profile_draft["commands"] = commands
     if config_sources:
